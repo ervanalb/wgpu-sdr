@@ -17,10 +17,12 @@
 //!   `scratch_size(input_chunks)` method. The size is a function of the input
 //!   length, and scratch contents are never read before being written, so the
 //!   same scratch buffer may be shared with other processors.
-//! - **Encoding.** `encode(input, output, scratch, &mut CommandEncoder)`
-//!   validates the caller's buffer slices and records every dispatch into the
-//!   provided encoder. It does not submit anything, which keeps the crate
-//!   equally usable on native and on the web.
+//! - **Encoding.** `encode(device, input, output, scratch, &mut
+//!   CommandEncoder)` validates the caller's buffer slices and records every
+//!   dispatch into the provided encoder. It does not submit anything, which
+//!   keeps the crate equally usable on native and on the web. Processors do
+//!   not retain the device or queue; callers pass them in where needed, and
+//!   the device must match the one used at construction.
 //! - **Purity.** Unless a method explicitly says otherwise, input slices are
 //!   never written, so the same input can feed several processors. Scratch is
 //!   considered dead after the call. Persistent state lives in buffers owned
@@ -36,4 +38,4 @@
 
 pub mod stft;
 
-pub use stft::{ComplexF32, ComplexI8, Stft, StftF32, StftI8, StftInput, StftOptions};
+pub use stft::{ComplexF32, ComplexI8, Stft, StftF32, StftI8, StftInput};

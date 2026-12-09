@@ -8,54 +8,70 @@ mod common;
 use common::*;
 use wgpu_sdr::{ComplexF32, ComplexI8, Error, Stft};
 
-fn gpu() -> Option<Gpu> {
-    let gpu = Gpu::new();
-    match &gpu {
-        Some(gpu) => eprintln!(
-            "wgpu-sdr tests: using adapter `{}` ({:?})",
-            gpu.adapter_info.name, gpu.adapter_info.backend
-        ),
-        None => eprintln!("wgpu-sdr tests: no wgpu adapter available, skipping GPU tests"),
+fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let gpu = gpu();
+    if gpu.is_none() {
+        eprintln!("wgpu-sdr tests: no wgpu adapter available, skipping GPU tests");
     }
     gpu
 }
 
-fn f32_case(gpu: &Gpu, chunk: usize, chunks: usize) {
+fn f32_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usize) {
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
-    check_stft::<ComplexF32>(gpu, chunk, chunks, bytemuck::cast_slice(&samples), &stream);
+    check_stft::<ComplexF32>(
+        device,
+        queue,
+        chunk,
+        chunks,
+        bytemuck::cast_slice(&samples),
+        &stream,
+    );
 }
 
-fn i8_case(gpu: &Gpu, chunk: usize, chunks: usize) {
+fn i8_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usize) {
     let samples = i8_samples(chunks * chunk * 2);
     let stream = stream_i8(&samples);
-    check_stft::<ComplexI8>(gpu, chunk, chunks, bytemuck::cast_slice(&samples), &stream);
+    check_stft::<ComplexI8>(
+        device,
+        queue,
+        chunk,
+        chunks,
+        bytemuck::cast_slice(&samples),
+        &stream,
+    );
 }
 
 #[test]
 fn stft_complex_f32_all_chunk_sizes() {
-    let Some(gpu) = gpu() else { return };
+    let Some((device, queue)) = setup() else {
+        return;
+    };
     // Cover radix-4-only, radix-4 plus radix-2, and the single-stage cases.
     for chunk in [2usize, 4, 8, 16, 32, 64, 128, 256, 512, 1024] {
         for chunks in [1usize, 3] {
-            f32_case(&gpu, chunk, chunks);
+            f32_case(&device, &queue, chunk, chunks);
         }
     }
 }
 
 #[test]
 fn stft_complex_i8_all_chunk_sizes() {
-    let Some(gpu) = gpu() else { return };
+    let Some((device, queue)) = setup() else {
+        return;
+    };
     for chunk in [2usize, 4, 8, 16, 32, 64, 128, 256, 512, 1024] {
         for chunks in [1usize, 3] {
-            i8_case(&gpu, chunk, chunks);
+            i8_case(&device, &queue, chunk, chunks);
         }
     }
 }
 
 #[test]
 fn stft_uses_and_preserves_overlap_state_across_calls() {
-    let Some(gpu) = gpu() else { return };
+    let Some((device, queue)) = setup() else {
+        return;
+    };
     let chunk = 32usize;
     let chunks = 5usize;
     let split = 4usize; // chunks in the first call; keeps the second slice 256-byte aligned
@@ -63,7 +79,8 @@ fn stft_uses_and_preserves_overlap_state_across_calls() {
     let f32_samples = f32_samples(chunks * chunk * 2);
     let f32_stream = stream_f32(&f32_samples);
     state_continuation::<ComplexF32>(
-        &gpu,
+        &device,
+        &queue,
         bytemuck::cast_slice(&f32_samples).to_vec(),
         &f32_stream,
         chunk,
@@ -74,7 +91,8 @@ fn stft_uses_and_preserves_overlap_state_across_calls() {
     let i8_samples = i8_samples(chunks * chunk * 2);
     let i8_stream = stream_i8(&i8_samples);
     state_continuation::<ComplexI8>(
-        &gpu,
+        &device,
+        &queue,
         bytemuck::cast_slice(&i8_samples).to_vec(),
         &i8_stream,
         chunk,
@@ -84,52 +102,53 @@ fn stft_uses_and_preserves_overlap_state_across_calls() {
 }
 
 fn state_continuation<S: wgpu_sdr::StftInput>(
-    gpu: &Gpu,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
     all_bytes: Vec<u8>,
     stream: &[(f64, f64)],
     chunk: usize,
     chunks: usize,
     split: usize,
 ) {
-    let stft = Stft::<S>::new(&gpu.device, chunk).unwrap();
+    let stft = Stft::<S>::new(device, chunk).unwrap();
     let chunk_bytes = stft.chunk_bytes();
 
-    let input = gpu.storage_buffer(all_bytes.len() as u64, "input");
-    gpu.queue.write_buffer(&input, 0, &all_bytes);
-    let output1 = gpu.storage_buffer(stft.output_size(split as u64), "output1");
-    let output2 = gpu.storage_buffer(stft.output_size((chunks - split) as u64), "output2");
-    let scratch = gpu.storage_buffer(stft.scratch_size(chunks as u64), "scratch");
+    let input = storage_buffer(device, all_bytes.len() as u64, "input");
+    queue.write_buffer(&input, 0, &all_bytes);
+    let output1 = storage_buffer(device, stft.output_size(split as u64), "output1");
+    let output2 = storage_buffer(device, stft.output_size((chunks - split) as u64), "output2");
+    let scratch = storage_buffer(device, stft.scratch_size(chunks as u64), "scratch");
 
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("stft part 1"),
-        });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("stft part 1"),
+    });
     stft.encode(
+        device,
         input.slice(0..split as u64 * chunk_bytes),
         output1.slice(..),
         scratch.slice(..),
         &mut encoder,
     )
     .unwrap();
-    gpu.submit(encoder);
+    submit(device, queue, encoder);
 
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("stft part 2"),
-        });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("stft part 2"),
+    });
     stft.encode(
+        device,
         input.slice(split as u64 * chunk_bytes..),
         output2.slice(..),
         scratch.slice(..),
         &mut encoder,
     )
     .unwrap();
-    gpu.submit(encoder);
+    submit(device, queue, encoder);
 
-    let mut actual: Vec<f32> = bytemuck::cast_slice(&gpu.read(&output1)).to_vec();
-    actual.extend_from_slice(bytemuck::cast_slice::<u8, f32>(&gpu.read(&output2)));
+    let mut actual: Vec<f32> = bytemuck::cast_slice(&read(device, queue, &output1)).to_vec();
+    actual.extend_from_slice(bytemuck::cast_slice::<u8, f32>(&read(
+        device, queue, &output2,
+    )));
 
     let reference = reference_stft(stream, chunk);
     assert_eq!(actual.len(), reference.len() * 2);
@@ -148,7 +167,9 @@ fn state_continuation<S: wgpu_sdr::StftInput>(
 
 #[test]
 fn stft_accepts_nonzero_but_aligned_slice_offsets() {
-    let Some(gpu) = gpu() else { return };
+    let Some((device, queue)) = setup() else {
+        return;
+    };
     let chunk = 32usize;
     let chunks = 2usize;
     let input_offset = 256u64;
@@ -157,33 +178,31 @@ fn stft_accepts_nonzero_but_aligned_slice_offsets() {
 
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
-    let stft = Stft::<ComplexF32>::new(&gpu.device, chunk).unwrap();
+    let stft = Stft::<ComplexF32>::new(&device, chunk).unwrap();
     let chunk_bytes = stft.chunk_bytes();
     let input_size = chunks as u64 * chunk_bytes;
     let output_size = stft.output_size(chunks as u64);
     let scratch_size = stft.scratch_size(chunks as u64);
 
-    let input = gpu.storage_buffer(input_offset + input_size, "input");
-    gpu.queue
-        .write_buffer(&input, input_offset, bytemuck::cast_slice(&samples));
-    let output = gpu.storage_buffer(output_offset + output_size, "output");
-    let scratch = gpu.storage_buffer(scratch_offset + scratch_size, "scratch");
+    let input = storage_buffer(&device, input_offset + input_size, "input");
+    queue.write_buffer(&input, input_offset, bytemuck::cast_slice(&samples));
+    let output = storage_buffer(&device, output_offset + output_size, "output");
+    let scratch = storage_buffer(&device, scratch_offset + scratch_size, "scratch");
 
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("stft offsets"),
-        });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("stft offsets"),
+    });
     stft.encode(
+        &device,
         input.slice(input_offset..input_offset + input_size),
         output.slice(output_offset..output_offset + output_size),
         scratch.slice(scratch_offset..scratch_offset + scratch_size),
         &mut encoder,
     )
     .unwrap();
-    gpu.submit(encoder);
+    submit(&device, &queue, encoder);
 
-    let raw = gpu.read(&output);
+    let raw = read(&device, &queue, &output);
     let start = output_offset as usize;
     let actual: Vec<f32> = bytemuck::cast_slice(&raw[start..start + output_size as usize]).to_vec();
     let reference = reference_stft(&stream, chunk);
@@ -199,43 +218,44 @@ fn stft_accepts_nonzero_but_aligned_slice_offsets() {
 
 #[test]
 fn stft_reset_state_starts_a_new_stream() {
-    let Some(gpu) = gpu() else { return };
+    let Some((device, queue)) = setup() else {
+        return;
+    };
     let chunk = 16usize;
     let chunks = 3usize;
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
 
-    let stft = Stft::<ComplexF32>::new(&gpu.device, chunk).unwrap();
-    let input = gpu.storage_buffer(
+    let stft = Stft::<ComplexF32>::new(&device, chunk).unwrap();
+    let input = storage_buffer(
+        &device,
         bytemuck::cast_slice::<f32, u8>(&samples).len() as u64,
         "input",
     );
-    gpu.queue
-        .write_buffer(&input, 0, bytemuck::cast_slice(&samples));
-    let output = gpu.storage_buffer(stft.output_size(chunks as u64), "output");
-    let scratch = gpu.storage_buffer(stft.scratch_size(chunks as u64).max(4), "scratch");
+    queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
+    let output = storage_buffer(&device, stft.output_size(chunks as u64), "output");
+    let scratch = storage_buffer(&device, stft.scratch_size(chunks as u64).max(4), "scratch");
 
     // Warm the overlap state with one run, then clear it and run again.
     for reset in [false, true] {
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("stft reset state"),
-            });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("stft reset state"),
+        });
         if reset {
             stft.reset_state(&mut encoder);
         }
         stft.encode(
+            &device,
             input.slice(..),
             output.slice(..),
             scratch.slice(..),
             &mut encoder,
         )
         .unwrap();
-        gpu.submit(encoder);
+        submit(&device, &queue, encoder);
     }
 
-    let actual: Vec<f32> = bytemuck::cast_slice(&gpu.read(&output)).to_vec();
+    let actual: Vec<f32> = bytemuck::cast_slice(&read(&device, &queue, &output)).to_vec();
     let reference = reference_stft(&stream, chunk);
     let worst = actual
         .as_chunks::<2>()
@@ -249,56 +269,61 @@ fn stft_reset_state_starts_a_new_stream() {
 
 #[test]
 fn stft_does_not_mutate_the_input() {
-    let Some(gpu) = gpu() else { return };
+    let Some((device, queue)) = setup() else {
+        return;
+    };
     let chunk = 32usize;
     let chunks = 3usize;
     let samples = i8_samples(chunks * chunk * 2);
     let bytes = bytemuck::cast_slice(&samples).to_vec();
 
-    let stft = Stft::<ComplexI8>::new(&gpu.device, chunk).unwrap();
-    let input = gpu.storage_buffer(bytes.len() as u64, "input");
-    gpu.queue.write_buffer(&input, 0, &bytes);
-    let output = gpu.storage_buffer(stft.output_size(chunks as u64), "output");
-    let scratch = gpu.storage_buffer(stft.scratch_size(chunks as u64).max(4), "scratch");
+    let stft = Stft::<ComplexI8>::new(&device, chunk).unwrap();
+    let input = storage_buffer(&device, bytes.len() as u64, "input");
+    queue.write_buffer(&input, 0, &bytes);
+    let output = storage_buffer(&device, stft.output_size(chunks as u64), "output");
+    let scratch = storage_buffer(&device, stft.scratch_size(chunks as u64).max(4), "scratch");
 
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("stft input immutability"),
-        });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("stft input immutability"),
+    });
     stft.encode(
+        &device,
         input.slice(..),
         output.slice(..),
         scratch.slice(..),
         &mut encoder,
     )
     .unwrap();
-    gpu.submit(encoder);
+    submit(&device, &queue, encoder);
 
-    assert_eq!(gpu.read(&input), bytes, "input buffer was modified");
+    assert_eq!(
+        read(&device, &queue, &input),
+        bytes,
+        "input buffer was modified"
+    );
 }
 
 #[test]
 fn stft_validates_slices() {
-    let Some(gpu) = gpu() else { return };
-    let stft = Stft::<ComplexF32>::new(&gpu.device, 64).unwrap();
+    let Some((device, _queue)) = setup() else {
+        return;
+    };
+    let stft = Stft::<ComplexF32>::new(&device, 64).unwrap();
     let chunk_bytes = stft.chunk_bytes();
     let output_size = stft.output_size(1);
     let scratch_size = stft.scratch_size(1);
 
-    let input = gpu.storage_buffer(chunk_bytes, "input");
-    let output = gpu.storage_buffer(output_size, "output");
-    let scratch = gpu.storage_buffer(scratch_size, "scratch");
+    let input = storage_buffer(&device, chunk_bytes, "input");
+    let output = storage_buffer(&device, output_size, "output");
+    let scratch = storage_buffer(&device, scratch_size, "scratch");
 
     let encode = |input: wgpu::BufferSlice<'_>,
                   output: wgpu::BufferSlice<'_>,
                   scratch: wgpu::BufferSlice<'_>| {
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("validation"),
-            });
-        stft.encode(input, output, scratch, &mut encoder)
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("validation"),
+        });
+        stft.encode(&device, input, output, scratch, &mut encoder)
     };
 
     let err = encode(
@@ -346,7 +371,7 @@ fn stft_validates_slices() {
         "unexpected error: {err}"
     );
 
-    let unstorable = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    let unstorable = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("input without STORAGE"),
         size: chunk_bytes,
         usage: wgpu::BufferUsages::COPY_DST,
@@ -361,26 +386,27 @@ fn stft_validates_slices() {
 
 #[test]
 fn stft_rejects_too_many_frames() {
-    let Some(gpu) = gpu() else { return };
-    let max = gpu.device.limits().max_compute_workgroups_per_dimension;
+    let Some((device, _queue)) = setup() else {
+        return;
+    };
+    let max = device.limits().max_compute_workgroups_per_dimension;
     // Only run where the limit is small enough to exercise cheaply.
     if max > 1 << 20 {
         return;
     }
-    let stft = Stft::<ComplexI8>::new(&gpu.device, 2).unwrap();
+    let stft = Stft::<ComplexI8>::new(&device, 2).unwrap();
     let chunks = (u64::from(max) / 2 + 1) as usize;
     let input_bytes = chunks as u64 * stft.chunk_bytes();
-    let input = gpu.storage_buffer(input_bytes, "input");
-    let output = gpu.storage_buffer(stft.output_size(chunks as u64), "output");
-    let scratch = gpu.storage_buffer(stft.scratch_size(chunks as u64).max(4), "scratch");
+    let input = storage_buffer(&device, input_bytes, "input");
+    let output = storage_buffer(&device, stft.output_size(chunks as u64), "output");
+    let scratch = storage_buffer(&device, stft.scratch_size(chunks as u64).max(4), "scratch");
 
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("too many frames"),
-        });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("too many frames"),
+    });
     let err = stft
         .encode(
+            &device,
             input.slice(..),
             output.slice(..),
             scratch.slice(..),

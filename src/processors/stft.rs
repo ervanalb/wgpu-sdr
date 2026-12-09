@@ -65,7 +65,7 @@ const F32_BYTES: u64 = 4;
 const COMPLEX_F32_BYTES: u64 = 2 * F32_BYTES;
 
 /// Default compute workgroup size.
-const DEFAULT_WORKGROUP: u32 = 64;
+const WORKGROUP_SIZE: u32 = 64;
 
 /// Marker for processors whose input is complex `f32`.
 ///
@@ -177,23 +177,6 @@ fn store_shifted(frame: u32, index: u32, value: vec2<f32>) {
 }
 "#;
 
-/// Options for constructing an [`Stft`] processor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StftOptions {
-    /// Compute workgroup size in the `x` dimension.
-    ///
-    /// Only affects scheduling: shaders use no workgroup memory.
-    pub workgroup_size: u32,
-}
-
-impl Default for StftOptions {
-    fn default() -> Self {
-        Self {
-            workgroup_size: DEFAULT_WORKGROUP,
-        }
-    }
-}
-
 /// A complex short-time Fourier transform processor.
 ///
 /// See the [module documentation](self) for the transform's definition and
@@ -221,17 +204,14 @@ impl Default for StftOptions {
 /// });
 ///
 /// let mut encoder = device.create_command_encoder(&Default::default());
-/// stft.encode(input.slice(..), output.slice(..), scratch.slice(..), &mut encoder)?;
+/// stft.encode(device, input.slice(..), output.slice(..), scratch.slice(..), &mut encoder)?;
 /// queue.submit([encoder.finish()]);
 /// # Ok(())
 /// # }
 /// ```
 #[derive(Debug)]
 pub struct Stft<S: StftInput> {
-    device: wgpu::Device,
-    plan: FftPlan,
     chunk_size: u32,
-    workgroup_size: u32,
     window: wgpu::Buffer,
     twiddles: wgpu::Buffer,
     state: wgpu::Buffer,
@@ -261,22 +241,10 @@ struct StftStage {
 }
 
 impl<S: StftInput> Stft<S> {
-    /// The default workgroup size used by [`Stft::new`].
-    pub const DEFAULT_WORKGROUP_SIZE: u32 = DEFAULT_WORKGROUP;
-
-    /// Build an STFT processor with the default options.
+    /// Build an STFT processor.
     ///
     /// `chunk_size` must be a power of two and at least 2.
     pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
-        Self::with_options(device, chunk_size, StftOptions::default())
-    }
-
-    /// Build an STFT processor with explicit options.
-    pub fn with_options(
-        device: &wgpu::Device,
-        chunk_size: usize,
-        options: StftOptions,
-    ) -> Result<Self> {
         let chunk_size = u32::try_from(chunk_size).map_err(|_| Error::InvalidChunkSize {
             chunk_size,
             minimum: 2,
@@ -287,9 +255,9 @@ impl<S: StftInput> Stft<S> {
         let max_workgroup_size = limits
             .max_compute_invocations_per_workgroup
             .min(limits.max_compute_workgroup_size_x);
-        if options.workgroup_size == 0 || options.workgroup_size > max_workgroup_size {
+        if WORKGROUP_SIZE > max_workgroup_size {
             return Err(Error::InvalidWorkgroupSize {
-                workgroup_size: options.workgroup_size,
+                workgroup_size: WORKGROUP_SIZE,
                 maximum: max_workgroup_size,
             });
         }
@@ -300,12 +268,12 @@ impl<S: StftInput> Stft<S> {
             .map(|stage| stage.groups(chunk_size))
             .max()
             .unwrap_or(0);
-        let widest_workgroups = widest_groups.div_ceil(options.workgroup_size);
+        let widest_workgroups = widest_groups.div_ceil(WORKGROUP_SIZE);
         if widest_workgroups > limits.max_compute_workgroups_per_dimension {
             return Err(Error::ChunkTooLarge {
                 chunk_size,
                 workgroups: widest_workgroups,
-                workgroup_size: options.workgroup_size,
+                workgroup_size: WORKGROUP_SIZE,
                 maximum: limits.max_compute_workgroups_per_dimension,
             });
         }
@@ -345,13 +313,7 @@ impl<S: StftInput> Stft<S> {
         let stage_count = plan.stages().len();
         let mut stages = Vec::with_capacity(stage_count);
         for (index, stage) in plan.stages().iter().enumerate() {
-            let source = stage_shader::<S>(
-                chunk_size,
-                options.workgroup_size,
-                index,
-                stage_count,
-                stage,
-            );
+            let source = stage_shader::<S>(chunk_size, WORKGROUP_SIZE, index, stage_count, stage);
             let pipeline = create_pipeline(
                 device,
                 &pipeline_layout,
@@ -364,12 +326,12 @@ impl<S: StftInput> Stft<S> {
             let dest_is_output = (stage_count - 1 - index) % 2 == 0;
             stages.push(StftStage {
                 pipeline,
-                workgroups: stage.groups(chunk_size).div_ceil(options.workgroup_size),
+                workgroups: stage.groups(chunk_size).div_ceil(WORKGROUP_SIZE),
                 dest_is_output,
             });
         }
 
-        let state_source = state_shader::<S>(chunk_size, options.workgroup_size);
+        let state_source = state_shader::<S>(chunk_size, WORKGROUP_SIZE);
         let state_pipeline = create_pipeline(
             device,
             &pipeline_layout,
@@ -378,37 +340,19 @@ impl<S: StftInput> Stft<S> {
         );
 
         Ok(Self {
-            device: device.clone(),
-            plan,
             chunk_size,
-            workgroup_size: options.workgroup_size,
             window: window_buffer,
             twiddles: twiddle_buffer,
             state: state_buffer,
             bind_group_layout,
             stages,
             state_pipeline,
-            state_workgroups: (chunk_size / 2).div_ceil(options.workgroup_size),
+            state_workgroups: (chunk_size / 2).div_ceil(WORKGROUP_SIZE),
             buffer_alignment: u64::from(limits.min_storage_buffer_offset_alignment),
             max_frames: limits.max_compute_workgroups_per_dimension,
             max_binding_size: limits.max_storage_buffer_binding_size,
             _input: PhantomData,
         })
-    }
-
-    /// Transform length, in complex samples.
-    pub fn chunk_size(&self) -> u32 {
-        self.chunk_size
-    }
-
-    /// Configured compute workgroup size.
-    pub fn workgroup_size(&self) -> u32 {
-        self.workgroup_size
-    }
-
-    /// The FFT plan used by this processor.
-    pub fn plan(&self) -> &FftPlan {
-        &self.plan
     }
 
     /// Bytes consumed by one input chunk.
@@ -435,22 +379,6 @@ impl<S: StftInput> Stft<S> {
         } else {
             self.output_size(input_chunks)
         }
-    }
-
-    /// The persistent Hann window buffer, for inspection or reuse.
-    pub fn window(&self) -> &wgpu::Buffer {
-        &self.window
-    }
-
-    /// The persistent FFT twiddle-factor buffer.
-    pub fn twiddles(&self) -> &wgpu::Buffer {
-        &self.twiddles
-    }
-
-    /// The persistent overlap-state buffer (the second half of the previous
-    /// call's last chunk).
-    pub fn state(&self) -> &wgpu::Buffer {
-        &self.state
     }
 
     /// Zero the overlap state so that the next call starts a new stream.
@@ -483,8 +411,11 @@ impl<S: StftInput> Stft<S> {
     /// dispatch's `y` dimension; split longer inputs into several calls.
     ///
     /// Nothing is submitted; the caller finishes and submits the encoder.
+    /// `device` must be the device this processor was constructed with; it is
+    /// used only to create the per-call bind groups and is not retained.
     pub fn encode(
         &self,
+        device: &wgpu::Device,
         input: wgpu::BufferSlice<'_>,
         output: wgpu::BufferSlice<'_>,
         scratch: wgpu::BufferSlice<'_>,
@@ -539,10 +470,16 @@ impl<S: StftInput> Stft<S> {
             });
         }
 
-        let bind_groups =
-            self.build_bind_groups(&input, &output, &scratch, input_size, required_output);
+        let bind_groups = self.build_bind_groups(
+            device,
+            &input,
+            &output,
+            &scratch,
+            input_size,
+            required_output,
+        );
         let state_bind_group =
-            self.build_state_bind_group(&input, &output, input_size, required_output);
+            self.build_state_bind_group(device, &input, &output, input_size, required_output);
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("wgpu-sdr stft"),
@@ -565,6 +502,7 @@ impl<S: StftInput> Stft<S> {
 
     fn build_bind_groups(
         &self,
+        device: &wgpu::Device,
         input: &wgpu::BufferSlice<'_>,
         output: &wgpu::BufferSlice<'_>,
         scratch: &wgpu::BufferSlice<'_>,
@@ -579,7 +517,7 @@ impl<S: StftInput> Stft<S> {
             } else {
                 bind_slice(scratch, dest_size)
             };
-            bind_groups.push(self.create_bind_group(source.clone(), destination.clone()));
+            bind_groups.push(self.create_bind_group(device, source.clone(), destination.clone()));
             source = destination;
         }
         bind_groups
@@ -587,20 +525,26 @@ impl<S: StftInput> Stft<S> {
 
     fn build_state_bind_group(
         &self,
+        device: &wgpu::Device,
         input: &wgpu::BufferSlice<'_>,
         output: &wgpu::BufferSlice<'_>,
         input_size: u64,
         dest_size: u64,
     ) -> wgpu::BindGroup {
-        self.create_bind_group(bind_slice(input, input_size), bind_slice(output, dest_size))
+        self.create_bind_group(
+            device,
+            bind_slice(input, input_size),
+            bind_slice(output, dest_size),
+        )
     }
 
     fn create_bind_group(
         &self,
+        device: &wgpu::Device,
         source: wgpu::BufferBinding<'_>,
         destination: wgpu::BufferBinding<'_>,
     ) -> wgpu::BindGroup {
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("wgpu-sdr stft bind group"),
             layout: &self.bind_group_layout,
             entries: &[

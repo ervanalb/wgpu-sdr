@@ -6,92 +6,81 @@
 use pollster::block_on;
 use wgpu_sdr::{Stft, StftInput};
 
-/// A device and queue, if this machine has a usable adapter.
-pub struct Gpu {
-    pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
-    pub adapter_info: wgpu::AdapterInfo,
+/// Try to create a device and queue. Returns `None` when no adapter is
+/// available, which makes tests skip rather than fail.
+pub fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .ok()?;
+    let info = adapter.get_info();
+    eprintln!(
+        "wgpu-sdr tests: using adapter `{}` ({:?})",
+        info.name, info.backend
+    );
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("wgpu-sdr test device"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        ..Default::default()
+    }))
+    .ok()?;
+    Some((device, queue))
 }
 
-impl Gpu {
-    /// Try to create a GPU context. Returns `None` when no adapter is
-    /// available, which makes tests skip rather than fail.
-    pub fn new() -> Option<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .ok()?;
-        let adapter_info = adapter.get_info();
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("wgpu-sdr test device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            ..Default::default()
-        }))
-        .ok()?;
-        Some(Self {
-            device,
-            queue,
-            adapter_info,
-        })
-    }
+pub fn storage_buffer(device: &wgpu::Device, size: u64, label: &str) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
 
-    pub fn storage_buffer(&self, size: u64, label: &str) -> wgpu::Buffer {
-        self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
+pub fn read(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Vec<u8> {
+    let size = buffer.size();
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("readback"),
+    });
+    encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, size);
+    queue.submit([encoder.finish()]);
 
-    pub fn read(&self, buffer: &wgpu::Buffer) -> Vec<u8> {
-        let size = buffer.size();
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("readback"),
-            });
-        encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, size);
-        self.queue.submit([encoder.finish()]);
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("device poll failed");
+    rx.recv()
+        .expect("map callback dropped")
+        .expect("map failed");
 
-        let slice = staging.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("device poll failed");
-        rx.recv()
-            .expect("map callback dropped")
-            .expect("map failed");
+    let data = slice
+        .get_mapped_range()
+        .expect("mapped range unavailable")
+        .to_vec();
+    staging.unmap();
+    data
+}
 
-        let data = slice
-            .get_mapped_range()
-            .expect("mapped range unavailable")
-            .to_vec();
-        staging.unmap();
-        data
-    }
-
-    /// Run one encoded command buffer to completion.
-    pub fn submit(&self, encoder: wgpu::CommandEncoder) {
-        self.queue.submit([encoder.finish()]);
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("device poll failed");
-    }
+/// Run one encoded command buffer to completion.
+pub fn submit(device: &wgpu::Device, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) {
+    queue.submit([encoder.finish()]);
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("device poll failed");
 }
 
 /// Host-side reference STFT.
@@ -191,38 +180,38 @@ pub fn f32_samples(count: usize) -> Vec<f32> {
 /// `samples` are the raw input bytes and `stream` is the same data converted
 /// to the host reference representation.
 pub fn check_stft<S: StftInput>(
-    gpu: &Gpu,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
     chunk: usize,
     chunks: usize,
     samples: &[u8],
     stream: &[(f64, f64)],
 ) {
-    let stft = Stft::<S>::new(&gpu.device, chunk).expect("Stft::new");
+    let stft = Stft::<S>::new(device, chunk).expect("Stft::new");
     let chunk_bytes = stft.chunk_bytes();
     let input_size = chunks as u64 * chunk_bytes;
     assert_eq!(samples.len() as u64, input_size);
 
-    let input = gpu.storage_buffer(input_size, "input");
-    gpu.queue.write_buffer(&input, 0, samples);
+    let input = storage_buffer(device, input_size, "input");
+    queue.write_buffer(&input, 0, samples);
 
-    let output = gpu.storage_buffer(stft.output_size(chunks as u64), "output");
-    let scratch = gpu.storage_buffer(stft.scratch_size(chunks as u64).max(4), "scratch");
+    let output = storage_buffer(device, stft.output_size(chunks as u64), "output");
+    let scratch = storage_buffer(device, stft.scratch_size(chunks as u64).max(4), "scratch");
 
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("stft"),
-        });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("stft"),
+    });
     stft.encode(
+        device,
         input.slice(..),
         output.slice(..),
         scratch.slice(..),
         &mut encoder,
     )
     .expect("encode");
-    gpu.submit(encoder);
+    submit(device, queue, encoder);
 
-    let actual: Vec<f32> = bytemuck::cast_slice(&gpu.read(&output)).to_vec();
+    let actual: Vec<f32> = bytemuck::cast_slice(&read(device, queue, &output)).to_vec();
     let reference = reference_stft(stream, chunk);
     assert_close(&actual, &reference, chunk, chunks);
 }

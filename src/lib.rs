@@ -35,8 +35,9 @@
 //! - a constructor taking the operation's configuration plus the `&Device`
 //!   (and `&Queue` only when uploading initial data requires it),
 //! - [`Stft::scratch_size`] (and similar helpers) to size a scratch buffer,
-//! - `encode(input, output, scratch, &mut CommandEncoder)`, which validates
-//!   the buffer slices and records every dispatch into the caller's encoder.
+//! - `encode(device, input, output, scratch, &mut CommandEncoder)`, which
+//!   validates the buffer slices and records every dispatch into the caller's
+//!   encoder.
 //!
 //! `encode` never mutates the input, so the same input can feed several
 //! processors. Scratch memory is never assumed to be initialized and never
@@ -75,6 +76,7 @@
 //!
 //! let mut encoder = device.create_command_encoder(&Default::default());
 //! stft.encode(
+//!     device,
 //!     input.slice(..),
 //!     output.slice(..),
 //!     scratch.slice(..),
@@ -100,4 +102,4 @@ pub mod kernels;
 pub mod processors;
 
 pub use error::{Error, Result};
-pub use processors::{ComplexF32, ComplexI8, Stft, StftF32, StftI8, StftInput, StftOptions};
+pub use processors::{ComplexF32, ComplexI8, Stft, StftF32, StftI8, StftInput};

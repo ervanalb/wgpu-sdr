@@ -32,8 +32,8 @@ A processor owns the GPU resources for one high-level operation: pipelines,
 bind-group layouts, windows, twiddle tables, persistent run-to-run state.
 Its constructor takes the configuration plus the `&Device` (and `&Queue` only
 when uploading initial data requires it).
-`encode(input, output, scratch, &mut CommandEncoder)` validates the caller's
-buffer slices and records every dispatch; nothing is submitted.
+`encode(device, input, output, scratch, &mut CommandEncoder)` validates the
+caller's buffer slices and records every dispatch; nothing is submitted.
 
 Processor conventions:
 
@@ -106,6 +106,7 @@ fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_
 
     let mut encoder = device.create_command_encoder(&Default::default());
     stft.encode(
+        device,
         input.slice(..),
         output.slice(..),
         scratch.slice(..),

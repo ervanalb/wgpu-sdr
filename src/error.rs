@@ -18,7 +18,7 @@ pub enum Error {
         minimum: usize,
     },
 
-    /// The requested compute workgroup size is out of range for this device.
+    /// The device cannot run the processor's fixed compute workgroup size.
     InvalidWorkgroupSize {
         /// The rejected size.
         workgroup_size: u32,
@@ -122,7 +122,8 @@ impl fmt::Display for Error {
                 maximum,
             } => write!(
                 f,
-                "invalid workgroup size {workgroup_size}: device maximum is {maximum}"
+                "device supports at most {maximum} workgroup invocations, but the processor \
+                 requires {workgroup_size}"
             ),
             Error::ChunkTooLarge {
                 chunk_size,

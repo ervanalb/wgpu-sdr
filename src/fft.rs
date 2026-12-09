@@ -121,11 +121,6 @@ impl FftPlan {
         self.n
     }
 
-    /// `log2(n)`.
-    pub fn log2_n(&self) -> u32 {
-        self.n.trailing_zeros()
-    }
-
     /// The ordered stages of the plan.
     pub fn stages(&self) -> &[FftStage] {
         &self.stages
@@ -135,44 +130,13 @@ impl FftPlan {
     pub fn twiddles(&self) -> &[f32] {
         &self.twiddles
     }
-
-    /// Whether the final stage is radix-2 because `log2(n)` is odd.
-    pub fn ends_with_radix2(&self) -> bool {
-        self.stages
-            .last()
-            .is_some_and(|stage| stage.radix == Radix::Two)
-    }
-}
-
-/// A straightforward `O(n^2)` forward DFT used by tests as a reference.
-///
-/// Input and output are interleaved complex `f32` pairs. This is intentionally
-/// slow: it exists so that FFT results can be checked against the definition
-/// of the transform.
-#[cfg(test)]
-fn dft_reference(input: &[f32]) -> Vec<f32> {
-    let n = input.len() / 2;
-    let mut out = vec![0.0f32; n * 2];
-    for k in 0..n {
-        let mut re = 0.0f64;
-        let mut im = 0.0f64;
-        for t in 0..n {
-            let angle = -TAU * (k as f64) * (t as f64) / (n as f64);
-            let (sin, cos) = angle.sin_cos();
-            let xr = input[2 * t] as f64;
-            let xi = input[2 * t + 1] as f64;
-            re += xr * cos - xi * sin;
-            im += xr * sin + xi * cos;
-        }
-        out[2 * k] = re as f32;
-        out[2 * k + 1] = im as f32;
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustfft::FftPlanner;
+    use rustfft::num_complex::Complex;
     use std::f64::consts::TAU;
 
     fn stockham(plan: &FftPlan, input: &[f32]) -> Vec<f32> {
@@ -276,7 +240,10 @@ mod tests {
                 assert_eq!(stage.p, expected_p, "n = {n}");
                 expected_p *= if stage.radix == Radix::Four { 4 } else { 2 };
             }
-            assert_eq!(plan.ends_with_radix2(), log2 % 2 == 1);
+            assert_eq!(
+                plan.stages().last().unwrap().radix == Radix::Two,
+                log2 % 2 == 1
+            );
 
             // Every stage's group count must exactly tile the data.
             for stage in plan.stages() {
@@ -299,7 +266,8 @@ mod tests {
     }
 
     #[test]
-    fn stockham_matches_the_dft_definition() {
+    fn stockham_matches_rustfft() {
+        let mut planner = FftPlanner::<f64>::new();
         for log2 in 1..=9u32 {
             let n = 1u32 << log2;
             let plan = FftPlan::new(n).unwrap();
@@ -309,12 +277,28 @@ mod tests {
                     [((0.7 * t).sin()) as f32, (0.31 * t * t).cos() as f32]
                 })
                 .collect();
+
+            let mut expected: Vec<Complex<f64>> = input
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| Complex::new(pair[0] as f64, pair[1] as f64))
+                .collect();
+            planner.plan_fft_forward(n as usize).process(&mut expected);
+
             let actual = stockham(&plan, &input);
-            let expected = dft_reference(&input);
-            for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            for (i, expected) in expected.iter().enumerate() {
                 assert!(
-                    (a - e).abs() < 1e-4,
-                    "n = {n}, sample {i}: got {a}, expected {e}"
+                    (actual[2 * i] as f64 - expected.re).abs() < 1e-4,
+                    "n = {n}, sample {i} real: got {}, expected {}",
+                    actual[2 * i],
+                    expected.re
+                );
+                assert!(
+                    (actual[2 * i + 1] as f64 - expected.im).abs() < 1e-4,
+                    "n = {n}, sample {i} imag: got {}, expected {}",
+                    actual[2 * i + 1],
+                    expected.im
                 );
             }
         }
