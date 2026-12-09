@@ -51,45 +51,21 @@ use std::num::NonZeroU64;
 
 use wgpu::util::DeviceExt;
 
+use num_complex::Complex;
+
 use crate::error::{Error, Result};
 use crate::fft::{FftPlan, FftStage};
 use crate::kernels::{
     IoFusion, PLAIN_LOAD, PLAIN_LOAD_FN, PLAIN_STORE, PLAIN_STORE_FN, SRC_TYPE_F32, SRC_TYPE_I8,
     StageOptions, StateUpdateOptions, render_stage, render_state_update,
 };
-use crate::slice::{ComplexSample, ComplexSlice};
-
-/// Bytes per `f32` scalar.
-const F32_BYTES: u64 = 4;
+use crate::slice::{TypedBufferSlice, TypedElement};
 
 /// Bytes per complex `f32` sample.
-const COMPLEX_F32_BYTES: u64 = 2 * F32_BYTES;
+const COMPLEX_F32_BYTES: u64 = <Complex<f32> as TypedElement>::BYTE_SIZE;
 
 /// Default compute workgroup size.
 const WORKGROUP_SIZE: u32 = 64;
-
-/// Marker for complex `f32` samples.
-///
-/// Used as the type parameter of [`Stft`] and as the element type of
-/// [`ComplexSlice`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct ComplexF32;
-
-/// Marker for complex `i8` samples.
-///
-/// The samples are interleaved signed bytes (`re`, `im`) normalized to
-/// `[-1, 1)` by dividing by 128. Used as the type parameter of [`Stft`] and as
-/// the element type of [`ComplexSlice`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct ComplexI8;
-
-impl ComplexSample for ComplexF32 {
-    const BYTE_SIZE: u64 = COMPLEX_F32_BYTES;
-}
-
-impl ComplexSample for ComplexI8 {
-    const BYTE_SIZE: u64 = 2;
-}
 
 mod sealed {
     pub trait Sealed {}
@@ -97,9 +73,9 @@ mod sealed {
 
 /// Input sample formats accepted by [`Stft`].
 ///
-/// This trait is sealed: the processor is defined for complex `i8`
-/// ([`ComplexI8`]) and complex `f32` ([`ComplexF32`]) only.
-pub trait StftInput: sealed::Sealed + ComplexSample {
+/// This trait is sealed: the processor is defined for complex `f32`
+/// ([`Complex<f32>`]) and complex `i8` ([`Complex<i8>`]) input only.
+pub trait StftInput: sealed::Sealed + TypedElement {
     /// WGSL type of the shader's read-only input binding.
     const SRC_WGSL_TYPE: &'static str;
     /// WGSL function that reads one complex sample relative to the start of
@@ -112,9 +88,9 @@ pub trait StftInput: sealed::Sealed + ComplexSample {
     const TOTAL_SAMPLES_WGSL: &'static str;
 }
 
-impl sealed::Sealed for ComplexF32 {}
+impl sealed::Sealed for Complex<f32> {}
 
-impl StftInput for ComplexF32 {
+impl StftInput for Complex<f32> {
     const SRC_WGSL_TYPE: &'static str = SRC_TYPE_F32;
 
     const READER_WGSL: &'static str = r#"
@@ -127,9 +103,9 @@ fn read_input_sample(sample: u32) -> vec2<f32> {
     const TOTAL_SAMPLES_WGSL: &'static str = "arrayLength(&src) / 2u";
 }
 
-impl sealed::Sealed for ComplexI8 {}
+impl sealed::Sealed for Complex<i8> {}
 
-impl StftInput for ComplexI8 {
+impl StftInput for Complex<i8> {
     const SRC_WGSL_TYPE: &'static str = SRC_TYPE_I8;
 
     const READER_WGSL: &'static str = r#"
@@ -192,10 +168,10 @@ fn store_shifted(frame: u32, index: u32, value: vec2<f32>) {
 /// # Example
 ///
 /// ```no_run
-/// use wgpu_sdr::{ComplexI8, Stft};
+/// use wgpu_sdr::{StftI8, TypedBufferSlice};
 ///
 /// # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
-/// let stft = Stft::<ComplexI8>::new(device, 512)?;
+/// let stft = StftI8::new(device, 512)?;
 /// let chunks = input.size() as usize / stft.chunk_bytes() as usize;
 /// let output = device.create_buffer(&wgpu::BufferDescriptor {
 ///     label: Some("stft output"),
@@ -213,8 +189,8 @@ fn store_shifted(frame: u32, index: u32, value: vec2<f32>) {
 /// let mut encoder = device.create_command_encoder(&Default::default());
 /// stft.encode(
 ///     device,
-///     input.slice(..).into(),
-///     output.slice(..).into(),
+///     TypedBufferSlice::new(input.slice(..), [chunks as u64, 512, 1])?,
+///     TypedBufferSlice::new(output.slice(..), [2 * chunks as u64, 512, 1])?,
 ///     scratch.slice(..),
 ///     &mut encoder,
 /// )?;
@@ -241,10 +217,10 @@ pub struct Stft<S: StftInput> {
 }
 
 /// A short-time Fourier transform over complex `i8` input.
-pub type StftI8 = Stft<ComplexI8>;
+pub type StftI8 = Stft<Complex<i8>>;
 
 /// A short-time Fourier transform over complex `f32` input.
-pub type StftF32 = Stft<ComplexF32>;
+pub type StftF32 = Stft<Complex<f32>>;
 
 #[derive(Debug)]
 struct StftStage {
@@ -406,15 +382,17 @@ impl<S: StftInput> Stft<S> {
     /// Record the STFT into `encoder`.
     ///
     /// `input` is a typed slice of complex samples in the processor's input
-    /// format and must contain a whole number of chunks. `output` is a typed
-    /// slice of complex `f32` samples and receives `2 * chunks` frames (see
-    /// the [module documentation](self) for the layout). `scratch` is a raw
+    /// format, shaped `[chunks, chunk_size, 1]`. `output` is a typed slice of
+    /// complex `f32` samples, shaped `[2 * chunks, chunk_size, 1]` (see the
+    /// [module documentation](self) for the frame layout). `scratch` is a raw
     /// slice and must be at least [`Self::scratch_size`] bytes when the plan
     /// has more than one stage. All underlying buffers must be created with
     /// [`wgpu::BufferUsages::STORAGE`].
     ///
-    /// The slices must not alias one another; the transform is not in-place.
-    /// Slice byte offsets must be aligned to the device's
+    /// Only the region described by each typed slice's shape is used; the
+    /// backing slices may be larger. The slices must not alias one another;
+    /// the transform is not in-place. Slice byte offsets must be aligned to
+    /// the device's
     /// [`min_storage_buffer_offset_alignment`](wgpu::Limits::min_storage_buffer_offset_alignment)
     /// (256 bytes on baseline WebGPU), and each used region must fit within
     /// the device's maximum storage-buffer binding size.
@@ -430,24 +408,22 @@ impl<S: StftInput> Stft<S> {
     pub fn encode(
         &self,
         device: &wgpu::Device,
-        input: ComplexSlice<'_, S>,
-        output: ComplexSlice<'_, ComplexF32>,
+        input: TypedBufferSlice<'_, S>,
+        output: TypedBufferSlice<'_, Complex<f32>>,
         scratch: wgpu::BufferSlice<'_>,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()> {
-        let sample_bytes = S::BYTE_SIZE;
         let chunk_samples = u64::from(self.chunk_size);
-        let input_size = input.size();
-        let samples = input.len();
-        if input_size != samples * sample_bytes || !samples.is_multiple_of(chunk_samples) {
-            return Err(Error::InputSizeNotMultiple {
-                size: input_size,
-                sample_bytes,
-                chunk_bytes: self.chunk_bytes(),
+        let input_shape = input.shape();
+        if input_shape[1] != chunk_samples || input_shape[2] != 1 {
+            return Err(Error::InvalidShape {
+                name: "input",
+                expected: "[chunks, chunk_size, 1]",
+                actual: input_shape,
             });
         }
 
-        let chunks = samples / chunk_samples;
+        let chunks = input_shape[0];
         if chunks == 0 {
             return Ok(());
         }
@@ -462,34 +438,33 @@ impl<S: StftInput> Stft<S> {
             });
         }
 
-        let required_output_samples =
-            frames
-                .checked_mul(chunk_samples)
-                .ok_or(Error::AddressOverflow {
-                    what: "output sample count",
-                })?;
-        let required_output = required_output_samples * COMPLEX_F32_BYTES;
+        let output_shape = output.shape();
+        if output_shape != [frames, chunk_samples, 1] {
+            return Err(Error::InvalidShape {
+                name: "output",
+                expected: "[2 * chunks, chunk_size, 1]",
+                actual: output_shape,
+            });
+        }
+
+        // The typed-slice invariant guarantees that the backing slices hold at
+        // least these many bytes, so the shape is the only length check needed.
+        let input_bytes = input.byte_len();
+        let required_output = output.byte_len();
         let use_scratch = self.stages.len() > 1;
         let required_scratch = self.scratch_size(chunks);
 
-        self.check_bindable("input", &input, input_size)?;
+        self.check_bindable("input", &input, input_bytes)?;
         self.check_bindable("output", &output, required_output)?;
         if use_scratch {
             self.check_bindable("scratch", &scratch, required_scratch)?;
-        }
-        if output.len() < required_output_samples {
-            return Err(Error::BufferSliceTooSmall {
-                name: "output",
-                required: required_output,
-                actual: output.size(),
-            });
-        }
-        if use_scratch && scratch.size() < required_scratch {
-            return Err(Error::BufferSliceTooSmall {
-                name: "scratch",
-                required: required_scratch,
-                actual: scratch.size(),
-            });
+            if scratch.size() < required_scratch {
+                return Err(Error::BufferSliceTooSmall {
+                    name: "scratch",
+                    required: required_scratch,
+                    actual: scratch.size(),
+                });
+            }
         }
 
         // Shader indices are relative to the bound slice, so the only 32-bit
@@ -511,11 +486,11 @@ impl<S: StftInput> Stft<S> {
             &input,
             &output,
             &scratch,
-            input_size,
+            input_bytes,
             required_output,
         );
         let state_bind_group =
-            self.build_state_bind_group(device, &input, &output, input_size, required_output);
+            self.build_state_bind_group(device, &input, &output, input_bytes, required_output);
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("wgpu-sdr stft"),
@@ -791,11 +766,13 @@ mod tests {
             let count = plan.stages().len();
 
             for (index, stage) in plan.stages().iter().enumerate() {
-                validate(&stage_shader::<ComplexF32>(chunk, 64, index, count, stage));
-                validate(&stage_shader::<ComplexI8>(chunk, 64, index, count, stage));
+                validate(&stage_shader::<Complex<f32>>(
+                    chunk, 64, index, count, stage,
+                ));
+                validate(&stage_shader::<Complex<i8>>(chunk, 64, index, count, stage));
             }
-            validate(&state_shader::<ComplexF32>(chunk, 64));
-            validate(&state_shader::<ComplexI8>(chunk, 64));
+            validate(&state_shader::<Complex<f32>>(chunk, 64));
+            validate(&state_shader::<Complex<i8>>(chunk, 64));
         }
     }
 
@@ -806,15 +783,15 @@ mod tests {
         let stages = plan.stages();
         assert!(stages.len() > 2, "test needs at least three stages");
 
-        let first = stage_shader::<ComplexF32>(chunk, 64, 0, stages.len(), &stages[0]);
+        let first = stage_shader::<Complex<f32>>(chunk, 64, 0, stages.len(), &stages[0]);
         assert!(first.contains("fn load_frame"));
         assert!(!first.contains("fn store_shifted"));
 
-        let middle = stage_shader::<ComplexF32>(chunk, 64, 1, stages.len(), &stages[1]);
+        let middle = stage_shader::<Complex<f32>>(chunk, 64, 1, stages.len(), &stages[1]);
         assert!(!middle.contains("fn load_frame"));
         assert!(!middle.contains("fn store_shifted"));
 
-        let last = stage_shader::<ComplexF32>(
+        let last = stage_shader::<Complex<f32>>(
             chunk,
             64,
             stages.len() - 1,

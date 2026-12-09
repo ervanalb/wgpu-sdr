@@ -34,8 +34,9 @@ Its constructor takes the configuration plus the `&Device` (and `&Queue` only
 when uploading initial data requires it).
 `encode(device, input, output, scratch, &mut CommandEncoder)` validates the
 caller's buffer slices and records every dispatch; nothing is submitted.
-Input and output are passed as `ComplexSlice` values, which record the sample
-format and sample count; scratch is a raw `wgpu::BufferSlice`.
+Input and output are passed as `TypedBufferSlice` values, which record the
+element type (`num_complex::Complex<T>`) and a three-dimensional shape; scratch
+is a raw `wgpu::BufferSlice`.
 
 Processor conventions:
 
@@ -52,11 +53,15 @@ Processor conventions:
 
 ## Included processors
 
-### Complex STFT — `Stft<S>`
+### Complex STFT — `Stft<Complex<T>>`
 
-`Stft<ComplexI8>` and `Stft<ComplexF32>` take a power-of-two chunk size.
-Complex `i8` input (interleaved `re, im` bytes) is normalized by `1/128`;
-complex `f32` passes through. Output is always complex `f32`.
+`Stft<Complex<i8>>` (alias `StftI8`) and `Stft<Complex<f32>>` (alias
+`StftF32`) take a power-of-two chunk size. Complex `i8` input is normalized by
+`1/128`; complex `f32` passes through. Output is always `Complex<f32>`.
+
+Input is shaped `[chunks, chunk_size, 1]`; output is shaped
+`[2 * chunks, chunk_size, 1]`. Typed slices guarantee that the backing buffer
+holds at least the shape's bytes, so the shape is the only length contract.
 
 For `N` input chunks the processor emits exactly `2 * N` output frames,
 overlapping by 50% and prefixed with silence:
@@ -87,10 +92,10 @@ Buffer contract for `n` input chunks (all slices need `STORAGE` usage):
 ## Example
 
 ```rust,no_run
-use wgpu_sdr::{ComplexF32, Stft};
+use wgpu_sdr::{StftF32, TypedBufferSlice};
 
 fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
-    let stft = Stft::<ComplexF32>::new(device, 1024)?;
+    let stft = StftF32::new(device, 1024)?;
     let chunks = input.size() / stft.chunk_bytes();
 
     let output = device.create_buffer(&wgpu::BufferDescriptor {
@@ -109,8 +114,8 @@ fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_
     let mut encoder = device.create_command_encoder(&Default::default());
     stft.encode(
         device,
-        input.slice(..).into(),
-        output.slice(..).into(),
+        TypedBufferSlice::new(input.slice(..), [chunks, 1024, 1])?,
+        TypedBufferSlice::new(output.slice(..), [2 * chunks, 1024, 1])?,
         scratch.slice(..),
         &mut encoder,
     )?;

@@ -39,16 +39,6 @@ pub enum Error {
         maximum: u32,
     },
 
-    /// The input slice is not a whole number of chunks.
-    InputSizeNotMultiple {
-        /// Size of the input slice in bytes.
-        size: u64,
-        /// Size of one complex sample.
-        sample_bytes: u64,
-        /// Size of one chunk in bytes.
-        chunk_bytes: u64,
-    },
-
     /// A caller-provided buffer slice is smaller than the operation needs.
     BufferSliceTooSmall {
         /// Which slice ("input", "output", or "scratch").
@@ -96,6 +86,28 @@ pub enum Error {
         what: &'static str,
     },
 
+    /// A typed slice's shape does not match its byte length.
+    ShapeMismatch {
+        /// The requested three-dimensional shape.
+        shape: [u64; 3],
+        /// Bytes per element.
+        element_bytes: u64,
+        /// Bytes required by the shape.
+        required: u64,
+        /// Bytes in the slice.
+        actual: u64,
+    },
+
+    /// A typed slice does not have the dimensions the operation expects.
+    InvalidShape {
+        /// Which slice ("input" or "output").
+        name: &'static str,
+        /// Human-readable description of the expected shape.
+        expected: &'static str,
+        /// The shape that was supplied.
+        actual: [u64; 3],
+    },
+
     /// A caller-provided buffer lacks a required usage flag.
     MissingBufferUsage {
         /// Which buffer ("input", "output", or "scratch").
@@ -135,15 +147,6 @@ impl fmt::Display for Error {
                 "chunk size {chunk_size} needs {workgroups} workgroups of size \
                  {workgroup_size}, but this device supports at most {maximum} per dimension"
             ),
-            Error::InputSizeNotMultiple {
-                size,
-                sample_bytes,
-                chunk_bytes,
-            } => write!(
-                f,
-                "input size {size} bytes is not a whole number of {chunk_bytes}-byte chunks \
-                 ({sample_bytes} bytes per complex sample)"
-            ),
             Error::BufferSliceTooSmall {
                 name,
                 required,
@@ -177,6 +180,24 @@ impl fmt::Display for Error {
             Error::AddressOverflow { what } => {
                 write!(f, "{what} does not fit in the shaders' 32-bit indexing")
             }
+            Error::ShapeMismatch {
+                shape,
+                element_bytes,
+                required,
+                actual,
+            } => write!(
+                f,
+                "shape {shape:?} of {element_bytes}-byte elements requires {required} bytes, \
+                 but the slice has {actual}"
+            ),
+            Error::InvalidShape {
+                name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "{name} shape {actual:?} does not match the expected {expected}"
+            ),
             Error::MissingBufferUsage {
                 name,
                 required,

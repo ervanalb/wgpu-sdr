@@ -4,7 +4,7 @@
 //! available, so `cargo test` works on headless CI machines as well.
 
 use pollster::block_on;
-use wgpu_sdr::{Stft, StftInput};
+use wgpu_sdr::{Stft, StftInput, TypedBufferSlice};
 
 /// Try to create a device and queue. Returns `None` when no adapter is
 /// available, which makes tests skip rather than fail.
@@ -203,8 +203,10 @@ pub fn check_stft<S: StftInput>(
     });
     stft.encode(
         device,
-        input.slice(..).into(),
-        output.slice(..).into(),
+        TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1])
+            .expect("input shape"),
+        TypedBufferSlice::new(output.slice(..), [2 * chunks as u64, chunk as u64, 1])
+            .expect("output shape"),
         scratch.slice(..),
         &mut encoder,
     )

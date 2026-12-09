@@ -20,12 +20,12 @@
 //! - **Encoding.** `encode(device, input, output, scratch, &mut
 //!   CommandEncoder)` validates the caller's buffer slices and records every
 //!   dispatch into the provided encoder. Input and output are typed
-//!   [`ComplexSlice`](crate::ComplexSlice)s, so the sample format and shape
-//!   are checked by the type system and by `encode`; scratch stays a raw
-//!   [`wgpu::BufferSlice`]. Nothing is submitted, which keeps the crate
-//!   equally usable on native and on the web. Processors do not retain the
-//!   device or queue; callers pass them in where needed, and the device must
-//!   match the one used at construction.
+//!   [`TypedBufferSlice`](crate::TypedBufferSlice)s, so the element type and
+//!   three-dimensional shape are checked by the type system and by `encode`;
+//!   scratch stays a raw [`wgpu::BufferSlice`]. Nothing is submitted, which
+//!   keeps the crate equally usable on native and on the web. Processors do
+//!   not retain the device or queue; callers pass them in where needed, and
+//!   the device must match the one used at construction.
 //! - **Purity.** Unless a method explicitly says otherwise, input slices are
 //!   never written, so the same input can feed several processors. Scratch is
 //!   considered dead after the call. Persistent state lives in buffers owned
@@ -41,4 +41,4 @@
 
 pub mod stft;
 
-pub use stft::{ComplexF32, ComplexI8, Stft, StftF32, StftI8, StftInput};
+pub use stft::{Stft, StftF32, StftI8, StftInput};

@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use wgpu_sdr::{ComplexF32, ComplexI8, ComplexSlice, Error, Stft};
+use wgpu_sdr::{Complex, Error, Stft, TypedBufferSlice};
 
 fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
     let gpu = gpu();
@@ -19,7 +19,7 @@ fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
 fn f32_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usize) {
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
-    check_stft::<ComplexF32>(
+    check_stft::<Complex<f32>>(
         device,
         queue,
         chunk,
@@ -32,7 +32,7 @@ fn f32_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: us
 fn i8_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usize) {
     let samples = i8_samples(chunks * chunk * 2);
     let stream = stream_i8(&samples);
-    check_stft::<ComplexI8>(
+    check_stft::<Complex<i8>>(
         device,
         queue,
         chunk,
@@ -78,7 +78,7 @@ fn stft_uses_and_preserves_overlap_state_across_calls() {
 
     let f32_samples = f32_samples(chunks * chunk * 2);
     let f32_stream = stream_f32(&f32_samples);
-    state_continuation::<ComplexF32>(
+    state_continuation::<Complex<f32>>(
         &device,
         &queue,
         bytemuck::cast_slice(&f32_samples).to_vec(),
@@ -90,7 +90,7 @@ fn stft_uses_and_preserves_overlap_state_across_calls() {
 
     let i8_samples = i8_samples(chunks * chunk * 2);
     let i8_stream = stream_i8(&i8_samples);
-    state_continuation::<ComplexI8>(
+    state_continuation::<Complex<i8>>(
         &device,
         &queue,
         bytemuck::cast_slice(&i8_samples).to_vec(),
@@ -124,21 +124,30 @@ fn state_continuation<S: wgpu_sdr::StftInput>(
     });
     stft.encode(
         device,
-        input.slice(0..split as u64 * chunk_bytes).into(),
-        output1.slice(..).into(),
+        TypedBufferSlice::new(
+            input.slice(0..split as u64 * chunk_bytes),
+            [split as u64, chunk as u64, 1],
+        )
+        .unwrap(),
+        TypedBufferSlice::new(output1.slice(..), [2 * split as u64, chunk as u64, 1]).unwrap(),
         scratch.slice(..),
         &mut encoder,
     )
     .unwrap();
     submit(device, queue, encoder);
 
+    let remaining = (chunks - split) as u64;
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("stft part 2"),
     });
     stft.encode(
         device,
-        input.slice(split as u64 * chunk_bytes..).into(),
-        output2.slice(..).into(),
+        TypedBufferSlice::new(
+            input.slice(split as u64 * chunk_bytes..),
+            [remaining, chunk as u64, 1],
+        )
+        .unwrap(),
+        TypedBufferSlice::new(output2.slice(..), [2 * remaining, chunk as u64, 1]).unwrap(),
         scratch.slice(..),
         &mut encoder,
     )
@@ -178,7 +187,7 @@ fn stft_accepts_nonzero_but_aligned_slice_offsets() {
 
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
-    let stft = Stft::<ComplexF32>::new(&device, chunk).unwrap();
+    let stft = Stft::<Complex<f32>>::new(&device, chunk).unwrap();
     let chunk_bytes = stft.chunk_bytes();
     let input_size = chunks as u64 * chunk_bytes;
     let output_size = stft.output_size(chunks as u64);
@@ -194,10 +203,16 @@ fn stft_accepts_nonzero_but_aligned_slice_offsets() {
     });
     stft.encode(
         &device,
-        input.slice(input_offset..input_offset + input_size).into(),
-        output
-            .slice(output_offset..output_offset + output_size)
-            .into(),
+        TypedBufferSlice::new(
+            input.slice(input_offset..input_offset + input_size),
+            [chunks as u64, chunk as u64, 1],
+        )
+        .unwrap(),
+        TypedBufferSlice::new(
+            output.slice(output_offset..output_offset + output_size),
+            [2 * chunks as u64, chunk as u64, 1],
+        )
+        .unwrap(),
         scratch.slice(scratch_offset..scratch_offset + scratch_size),
         &mut encoder,
     )
@@ -228,7 +243,7 @@ fn stft_reset_state_starts_a_new_stream() {
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
 
-    let stft = Stft::<ComplexF32>::new(&device, chunk).unwrap();
+    let stft = Stft::<Complex<f32>>::new(&device, chunk).unwrap();
     let input = storage_buffer(
         &device,
         bytemuck::cast_slice::<f32, u8>(&samples).len() as u64,
@@ -248,8 +263,8 @@ fn stft_reset_state_starts_a_new_stream() {
         }
         stft.encode(
             &device,
-            input.slice(..).into(),
-            output.slice(..).into(),
+            TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
+            TypedBufferSlice::new(output.slice(..), [2 * chunks as u64, chunk as u64, 1]).unwrap(),
             scratch.slice(..),
             &mut encoder,
         )
@@ -279,7 +294,7 @@ fn stft_does_not_mutate_the_input() {
     let samples = i8_samples(chunks * chunk * 2);
     let bytes = bytemuck::cast_slice(&samples).to_vec();
 
-    let stft = Stft::<ComplexI8>::new(&device, chunk).unwrap();
+    let stft = Stft::<Complex<i8>>::new(&device, chunk).unwrap();
     let input = storage_buffer(&device, bytes.len() as u64, "input");
     queue.write_buffer(&input, 0, &bytes);
     let output = storage_buffer(&device, stft.output_size(chunks as u64), "output");
@@ -290,8 +305,8 @@ fn stft_does_not_mutate_the_input() {
     });
     stft.encode(
         &device,
-        input.slice(..).into(),
-        output.slice(..).into(),
+        TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
+        TypedBufferSlice::new(output.slice(..), [2 * chunks as u64, chunk as u64, 1]).unwrap(),
         scratch.slice(..),
         &mut encoder,
     )
@@ -306,21 +321,91 @@ fn stft_does_not_mutate_the_input() {
 }
 
 #[test]
+fn typed_slice_requires_enough_but_allows_extra_bytes() {
+    let Some((device, _queue)) = setup() else {
+        return;
+    };
+    let backing = storage_buffer(&device, 256, "backing");
+
+    let view = TypedBufferSlice::<Complex<f32>>::new(backing.slice(..), [2, 4, 1]).unwrap();
+    assert_eq!(view.shape(), [2, 4, 1]);
+    assert_eq!(view.len(), 8);
+    assert_eq!(view.byte_len(), 64);
+    assert_eq!(view.size(), 256);
+
+    assert!(
+        TypedBufferSlice::<Complex<f32>>::new(backing.slice(..), [9, 4, 1]).is_err(),
+        "a shape larger than the slice must be rejected"
+    );
+}
+
+#[test]
+fn stft_uses_only_the_shaped_region_of_a_larger_slice() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let chunk = 16usize;
+    let chunks = 3usize;
+    let samples = f32_samples(chunks * chunk * 2);
+    let stream = stream_f32(&samples);
+
+    let stft = Stft::<Complex<f32>>::new(&device, chunk).unwrap();
+    let chunk_bytes = stft.chunk_bytes();
+    let input_bytes = chunks as u64 * chunk_bytes;
+    let output_bytes = stft.output_size(chunks as u64);
+
+    // Both slices are deliberately larger than the shapes they are viewed
+    // with; encode must bind only the shaped regions.
+    let input = storage_buffer(&device, input_bytes + 256, "input");
+    queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
+    let output = storage_buffer(&device, output_bytes + 256, "output");
+    let scratch = storage_buffer(&device, stft.scratch_size(chunks as u64).max(4), "scratch");
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("stft padded slices"),
+    });
+    stft.encode(
+        &device,
+        TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
+        TypedBufferSlice::new(output.slice(..), [2 * chunks as u64, chunk as u64, 1]).unwrap(),
+        scratch.slice(..),
+        &mut encoder,
+    )
+    .unwrap();
+    submit(&device, &queue, encoder);
+
+    let raw = read(&device, &queue, &output);
+    let actual: Vec<f32> = bytemuck::cast_slice(&raw[..output_bytes as usize]).to_vec();
+    let reference = reference_stft(&stream, chunk);
+    let worst = actual
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(&reference)
+        .map(|(a, r)| (a[0] as f64 - r.0).abs().max((a[1] as f64 - r.1).abs()))
+        .fold(0.0f64, f64::max);
+    assert!(worst < 1e-4, "padded-slice mismatch, max error {worst:e}");
+}
+
+#[test]
 fn stft_validates_slices() {
     let Some((device, _queue)) = setup() else {
         return;
     };
-    let stft = Stft::<ComplexF32>::new(&device, 64).unwrap();
+    let stft = Stft::<Complex<f32>>::new(&device, 64).unwrap();
     let chunk_bytes = stft.chunk_bytes();
     let output_size = stft.output_size(1);
     let scratch_size = stft.scratch_size(1);
 
     let input = storage_buffer(&device, chunk_bytes, "input");
-    let output = storage_buffer(&device, output_size, "output");
+    let output = storage_buffer(&device, output_size + 2, "output");
     let scratch = storage_buffer(&device, scratch_size, "scratch");
 
-    let encode = |input: ComplexSlice<'_, ComplexF32>,
-                  output: ComplexSlice<'_, ComplexF32>,
+    let input_shape = [1, 64, 1];
+    let output_shape = [2, 64, 1];
+
+    let encode = |input: TypedBufferSlice<'_, Complex<f32>>,
+                  output: TypedBufferSlice<'_, Complex<f32>>,
                   scratch: wgpu::BufferSlice<'_>| {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("validation"),
@@ -328,31 +413,40 @@ fn stft_validates_slices() {
         stft.encode(&device, input, output, scratch, &mut encoder)
     };
 
+    let shape_mismatch =
+        TypedBufferSlice::<Complex<f32>>::new(input.slice(0..chunk_bytes - 4), [1, 64, 1])
+            .unwrap_err();
+    assert!(
+        matches!(shape_mismatch, Error::ShapeMismatch { .. }),
+        "unexpected error: {shape_mismatch}"
+    );
+
+    // A one-dimensional view has the wrong shape for the processor.
     let err = encode(
-        input.slice(0..chunk_bytes - 4).into(),
-        output.slice(..).into(),
+        input.slice(..).into(),
+        TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
         scratch.slice(..),
     )
     .unwrap_err();
     assert!(
-        matches!(err, Error::InputSizeNotMultiple { .. }),
+        matches!(err, Error::InvalidShape { name: "input", .. }),
         "unexpected error: {err}"
     );
 
     let err = encode(
-        input.slice(..).into(),
-        output.slice(0..output_size - 4).into(),
+        TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
+        output.slice(0..output_size).into(),
         scratch.slice(..),
     )
     .unwrap_err();
     assert!(
-        matches!(err, Error::BufferSliceTooSmall { name: "output", .. }),
+        matches!(err, Error::InvalidShape { name: "output", .. }),
         "unexpected error: {err}"
     );
 
     let err = encode(
-        input.slice(..).into(),
-        output.slice(..).into(),
+        TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
         scratch.slice(0..scratch_size - 4),
     )
     .unwrap_err();
@@ -367,9 +461,10 @@ fn stft_validates_slices() {
         "unexpected error: {err}"
     );
 
+    // Same byte length, but a misaligned start.
     let err = encode(
-        input.slice(..).into(),
-        output.slice(2..).into(),
+        TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(2..2 + output_size), output_shape).unwrap(),
         scratch.slice(..),
     )
     .unwrap_err();
@@ -385,8 +480,8 @@ fn stft_validates_slices() {
         mapped_at_creation: false,
     });
     let err = encode(
-        unstorable.slice(..).into(),
-        output.slice(..).into(),
+        TypedBufferSlice::new(unstorable.slice(..), input_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
         scratch.slice(..),
     )
     .unwrap_err();
@@ -406,7 +501,7 @@ fn stft_rejects_too_many_frames() {
     if max > 1 << 20 {
         return;
     }
-    let stft = Stft::<ComplexI8>::new(&device, 2).unwrap();
+    let stft = Stft::<Complex<i8>>::new(&device, 2).unwrap();
     let chunks = (u64::from(max) / 2 + 1) as usize;
     let input_bytes = chunks as u64 * stft.chunk_bytes();
     let input = storage_buffer(&device, input_bytes, "input");
@@ -419,8 +514,8 @@ fn stft_rejects_too_many_frames() {
     let err = stft
         .encode(
             &device,
-            input.slice(..).into(),
-            output.slice(..).into(),
+            TypedBufferSlice::new(input.slice(..), [chunks as u64, 2, 1]).unwrap(),
+            TypedBufferSlice::new(output.slice(..), [2 * chunks as u64, 2, 1]).unwrap(),
             scratch.slice(..),
             &mut encoder,
         )
