@@ -8,7 +8,7 @@ mod common;
 
 use common::*;
 use wgpu_sdr::{
-    Complex, Error, ReassignedBin, ReassignedSpectrogram, TypedBufferSlice, TypedElement,
+    Complex, Error, ReassignedBin, ReassignedSpectrogram, Stft, TypedBufferSlice, TypedElement,
 };
 
 fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -458,4 +458,142 @@ fn reassigned_validates_slices() {
         matches!(err, Error::MissingBufferUsage { name: "input", .. }),
         "unexpected error: {err}"
     );
+}
+
+/// For an impulse at global sample `position`, every windowed frame that sees
+/// it has the same group-delay adjustment, so the reassigned time must land
+/// exactly on the impulse.
+#[test]
+fn reassigned_impulse_time_lands_on_the_impulse() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let chunk = 64usize;
+    let chunks = 4usize;
+
+    for position in [5usize, 17, 67, 130, 200] {
+        let mut samples = vec![0.0f32; chunks * chunk * 2];
+        samples[position * 2] = 1.0;
+
+        let processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
+        let input = storage_buffer(
+            &device,
+            bytemuck::cast_slice::<f32, u8>(&samples).len() as u64,
+            "input",
+        );
+        queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
+        let output = storage_buffer(&device, processor.output_size(chunks as u64), "output");
+        let scratch = storage_buffer(&device, processor.scratch_size(chunks as u64), "scratch");
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("reassigned impulse"),
+        });
+        processor
+            .encode(
+                &device,
+                TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
+                TypedBufferSlice::<ReassignedBin>::new(
+                    output.slice(..),
+                    [2 * chunks as u64, chunk as u64, 1],
+                )
+                .unwrap(),
+                scratch.slice(..),
+                &mut encoder,
+            )
+            .unwrap();
+        submit(&device, &queue, encoder);
+
+        let raw = read(&device, &queue, &output);
+        let cells: &[f32] = bytemuck::cast_slice(&raw);
+
+        for frame in 0..2 * chunks {
+            let nominal_time = frame as f64 * chunk as f64 / 2.0;
+            for bin in 0..chunk {
+                let cell = frame * chunk + bin;
+                let power = cells[cell * 3] as f64;
+                if power <= 1e-6 {
+                    continue;
+                }
+                let reassigned_time = nominal_time + cells[cell * 3 + 1] as f64;
+                assert!(
+                    (reassigned_time - position as f64).abs() < 1e-2,
+                    "impulse at {position}, frame {frame}, bin {bin}: reassigned to \
+                     {reassigned_time}"
+                );
+            }
+        }
+    }
+}
+
+/// The first cell entry is defined to be the squared magnitude of the STFT
+/// output, so the two processors must agree on it.
+#[test]
+fn reassigned_power_matches_stft() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let chunk = 64usize;
+    let chunks = 3usize;
+    let samples = f32_samples(chunks * chunk * 2);
+
+    let input = storage_buffer(
+        &device,
+        bytemuck::cast_slice::<f32, u8>(&samples).len() as u64,
+        "input",
+    );
+    queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
+
+    let stft = Stft::<f32>::new(&device, chunk).unwrap();
+    let stft_output = storage_buffer(&device, stft.output_size(chunks as u64), "stft output");
+    let stft_scratch = storage_buffer(
+        &device,
+        stft.scratch_size(chunks as u64).max(4),
+        "stft scratch",
+    );
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("stft reference"),
+    });
+    stft.encode(
+        &device,
+        TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
+        TypedBufferSlice::new(stft_output.slice(..), [2 * chunks as u64, chunk as u64, 1]).unwrap(),
+        stft_scratch.slice(..),
+        &mut encoder,
+    )
+    .unwrap();
+    submit(&device, &queue, encoder);
+
+    let processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
+    let output = storage_buffer(&device, processor.output_size(chunks as u64), "output");
+    let scratch = storage_buffer(&device, processor.scratch_size(chunks as u64), "scratch");
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("reassigned power"),
+    });
+    processor
+        .encode(
+            &device,
+            TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
+            TypedBufferSlice::<ReassignedBin>::new(
+                output.slice(..),
+                [2 * chunks as u64, chunk as u64, 1],
+            )
+            .unwrap(),
+            scratch.slice(..),
+            &mut encoder,
+        )
+        .unwrap();
+    submit(&device, &queue, encoder);
+
+    let spectra: Vec<f32> = bytemuck::cast_slice(&read(&device, &queue, &stft_output)).to_vec();
+    let cells: Vec<f32> = bytemuck::cast_slice(&read(&device, &queue, &output)).to_vec();
+    assert_eq!(cells.len(), 2 * chunks * chunk * 3);
+
+    for cell in 0..2 * chunks * chunk {
+        let expected = spectra[2 * cell].powi(2) + spectra[2 * cell + 1].powi(2);
+        let actual = cells[3 * cell];
+        assert!(
+            (actual - expected).abs() <= 1e-6 + 1e-4 * expected.abs(),
+            "cell {cell}: power {actual:e} vs STFT magnitude squared {expected:e}"
+        );
+    }
 }
