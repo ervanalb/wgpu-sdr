@@ -2,9 +2,9 @@
 //!
 //! [`Stft`] turns a stream of complex samples into overlapping, windowed,
 //! DC-centered spectra. It is generic over the input sample format: complex
-//! `i8` samples (two bytes per sample, interleaved) are normalized to
-//! `[-1, 1)` while complex `f32` samples pass through unchanged. Output is
-//! always complex `f32`.
+//! `i8` samples (two bytes per sample, interleaved) are divided by 128 and
+//! thus normalized to `[-1, 1)` while complex `f32` samples pass through
+//! unchanged. Output is always complex `f32`.
 //!
 //! # Frames
 //!
@@ -23,9 +23,10 @@
 //! next part of the stream continues the overlap rather than restarting from
 //! silence. Call [`Stft::reset_state`] to begin a new stream.
 //!
-//! Every frame is multiplied by a periodic Hann window, transformed with the
-//! in-house Stockham FFT (see [`crate::fft`]), shifted so that DC is in the
-//! center bin, and scaled by `1 / chunk_size`.
+//! Every frame is multiplied by the periodic Hann window
+//! `w[n] = 0.5 - 0.5 cos(2 pi n / chunk_size)`, transformed with the in-house
+//! Stockham FFT (see [`crate::fft`]), shifted so that DC is in the center bin,
+//! and scaled by `1 / chunk_size`.
 //!
 //! # Fusion
 //!

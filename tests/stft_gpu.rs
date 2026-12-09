@@ -198,6 +198,37 @@ fn stft_accepts_nonzero_but_aligned_slice_offsets() {
 }
 
 #[test]
+fn stft_does_not_mutate_the_input() {
+    let Some(gpu) = gpu() else { return };
+    let chunk = 32usize;
+    let chunks = 3usize;
+    let samples = i8_samples(chunks * chunk * 2);
+    let bytes = bytemuck::cast_slice(&samples).to_vec();
+
+    let stft = Stft::<ComplexI8>::new(&gpu.device, &gpu.queue, chunk).unwrap();
+    let input = gpu.storage_buffer(bytes.len() as u64, "input");
+    gpu.queue.write_buffer(&input, 0, &bytes);
+    let output = gpu.storage_buffer(stft.output_size(chunks as u64), "output");
+    let scratch = gpu.storage_buffer(stft.scratch_size(chunks as u64).max(4), "scratch");
+
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("stft input immutability"),
+        });
+    stft.encode(
+        input.slice(..),
+        output.slice(..),
+        scratch.slice(..),
+        &mut encoder,
+    )
+    .unwrap();
+    gpu.submit(encoder);
+
+    assert_eq!(gpu.read(&input), bytes, "input buffer was modified");
+}
+
+#[test]
 fn stft_validates_slices() {
     let Some(gpu) = gpu() else { return };
     let stft = Stft::<ComplexF32>::new(&gpu.device, &gpu.queue, 64).unwrap();
