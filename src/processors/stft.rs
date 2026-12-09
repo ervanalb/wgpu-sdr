@@ -47,108 +47,13 @@
 //! lives at `(f * chunk_size + k) * 2` `f32`s into the output slice.
 
 use std::marker::PhantomData;
-use std::num::NonZeroU64;
-
-use wgpu::util::DeviceExt;
 
 use num_complex::Complex;
 
 use crate::error::{Error, Result};
-use crate::fft::{FftPlan, FftStage};
-use crate::kernels::{
-    IoFusion, PLAIN_LOAD, PLAIN_LOAD_FN, PLAIN_STORE, PLAIN_STORE_FN, SRC_TYPE_F32, SRC_TYPE_I8,
-    StageOptions, StateUpdateOptions, render_stage, render_state_update,
-};
 use crate::slice::{TypedBufferSlice, TypedElement};
 
-/// Bytes per complex `f32` sample.
-const COMPLEX_F32_BYTES: u64 = <Complex<f32> as TypedElement>::BYTE_SIZE;
-
-/// Default compute workgroup size.
-const WORKGROUP_SIZE: u32 = 64;
-
-/// WGSL and layout details for one input sample format.
-#[derive(Debug, Clone, Copy)]
-struct InputKind {
-    /// Bytes per complex sample.
-    sample_bytes: u64,
-    /// WGSL type of the read-only source binding.
-    src_wgsl_type: &'static str,
-    /// WGSL functions that read a complex sample.
-    reader_wgsl: &'static str,
-    /// WGSL expression for the number of complex samples in the binding.
-    total_samples_wgsl: &'static str,
-}
-
-const F32_READER_WGSL: &str = r#"
-fn read_input_sample(sample: u32) -> vec2<f32> {
-    let base = sample * 2u;
-    return vec2<f32>(src[base], src[base + 1u]);
-}
-"#;
-
-const I8_READER_WGSL: &str = r#"
-fn read_input_byte(byte: u32) -> f32 {
-    let word = src[byte >> 2u];
-    let shift = (byte & 3u) * 8u;
-    let raw = (word >> shift) & 0xffu;
-    return f32(bitcast<i32>(raw << 24u) >> 24u) * (1.0 / 128.0);
-}
-
-fn read_input_sample(sample: u32) -> vec2<f32> {
-    let byte = sample << 1u;
-    return vec2<f32>(read_input_byte(byte), read_input_byte(byte + 1u));
-}
-"#;
-
-const F32_INPUT: InputKind = InputKind {
-    sample_bytes: <Complex<f32> as TypedElement>::BYTE_SIZE,
-    src_wgsl_type: SRC_TYPE_F32,
-    reader_wgsl: F32_READER_WGSL,
-    total_samples_wgsl: "arrayLength(&src) / 2u",
-};
-
-const I8_INPUT: InputKind = InputKind {
-    sample_bytes: <Complex<i8> as TypedElement>::BYTE_SIZE,
-    src_wgsl_type: SRC_TYPE_I8,
-    reader_wgsl: I8_READER_WGSL,
-    total_samples_wgsl: "arrayLength(&src) * 2u",
-};
-
-/// WGSL fragment that assembles one windowed sample of an output frame.
-///
-/// Indices are relative to the bound input slice. `state` holds the second
-/// half of the previous call's last chunk; `window` holds the Hann window.
-const STFT_LOAD_DEFINITION: &str = r#"
-fn load_frame(frame: u32, index: u32) -> vec2<f32> {
-    let half = N >> 1u;
-    let chunk = frame >> 1u;
-    var value: vec2<f32>;
-    if ((frame & 1u) == 1u) {
-        value = read_input_sample(chunk * N + index);
-    } else if (index < half) {
-        if (chunk == 0u) {
-            value = state[index];
-        } else {
-            value = read_input_sample(chunk * N - half + index);
-        }
-    } else {
-        value = read_input_sample(chunk * N + index - half);
-    }
-    return value * window[index];
-}
-"#;
-
-/// WGSL fragment that writes one FFT output sample with the DC shift and the
-/// `1 / N` scale fused into the store.
-const STFT_STORE_DEFINITION: &str = r#"
-fn store_shifted(frame: u32, index: u32, value: vec2<f32>) {
-    let shifted = (index + (N >> 1u)) & (N - 1u);
-    let base = frame * N * 2u + shifted * 2u;
-    dst[base] = value.x / f32(N);
-    dst[base + 1u] = value.y / f32(N);
-}
-"#;
+use super::shared::{self, InputKind, COMPLEX_F32_BYTES, SHIFTED_STORE_DEFINITION, WORKGROUP_SIZE};
 
 /// A complex short-time Fourier transform processor.
 ///
@@ -220,94 +125,77 @@ struct StftStage {
 
 impl<T> Stft<T> {
     fn build(device: &wgpu::Device, chunk_size: usize, input: InputKind) -> Result<Self> {
-        let chunk_size = u32::try_from(chunk_size).map_err(|_| Error::InvalidChunkSize {
-            chunk_size,
-            minimum: 2,
-        })?;
-        let plan = FftPlan::new(chunk_size)?;
-
-        let limits = device.limits();
-        let max_workgroup_size = limits
-            .max_compute_invocations_per_workgroup
-            .min(limits.max_compute_workgroup_size_x);
-        if WORKGROUP_SIZE > max_workgroup_size {
-            return Err(Error::InvalidWorkgroupSize {
-                workgroup_size: WORKGROUP_SIZE,
-                maximum: max_workgroup_size,
-            });
-        }
-
-        let widest_groups = plan
-            .stages()
-            .iter()
-            .map(|stage| stage.groups(chunk_size))
-            .max()
-            .unwrap_or(0);
-        let widest_workgroups = widest_groups.div_ceil(WORKGROUP_SIZE);
-        if widest_workgroups > limits.max_compute_workgroups_per_dimension {
-            return Err(Error::ChunkTooLarge {
-                chunk_size,
-                workgroups: widest_workgroups,
-                workgroup_size: WORKGROUP_SIZE,
-                maximum: limits.max_compute_workgroups_per_dimension,
-            });
-        }
+        let (chunk_size, plan) = shared::plan(chunk_size)?;
+        let limits = shared::device_limits(device, &plan, chunk_size)?;
 
         // A periodic Hann window is the natural choice for overlapping STFT
         // frames: w[n] = 0.5 - 0.5*cos(2*pi*n/N).
-        let window: Vec<f32> = (0..chunk_size)
-            .map(|n| {
-                let phase = std::f64::consts::TAU * f64::from(n) / f64::from(chunk_size);
-                (0.5 - 0.5 * phase.cos()) as f32
+        let window = shared::hann_window(chunk_size);
+
+        let window_buffer = shared::storage_buffer(
+            device,
+            "wgpu-sdr stft window",
+            bytemuck::cast_slice(&window),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let twiddle_buffer = shared::storage_buffer(
+            device,
+            "wgpu-sdr stft twiddles",
+            bytemuck::cast_slice(plan.twiddles()),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let state_buffer = shared::storage_buffer(
+            device,
+            "wgpu-sdr stft overlap state",
+            &vec![0u8; chunk_size as usize * 4],
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+
+        let bind_group_layout = shared::create_bind_group_layout(
+            device,
+            "wgpu-sdr stft bind group layout",
+            &[
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferBindingType::Storage { read_only: false },
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferBindingType::Storage { read_only: false },
+            ],
+        );
+        let pipeline_layout = shared::create_pipeline_layout(
+            device,
+            "wgpu-sdr stft pipeline layout",
+            &bind_group_layout,
+        );
+
+        let stage_count = plan.stages().len();
+        let built = shared::build_stage_pipelines(
+            device,
+            &pipeline_layout,
+            &plan,
+            chunk_size,
+            input,
+            SHIFTED_STORE_DEFINITION,
+            "store_shifted",
+            "wgpu-sdr stft",
+        );
+        let stages = built
+            .into_iter()
+            .enumerate()
+            .map(|(index, stage)| {
+                // Alternate destinations so that the last stage always lands
+                // in the caller's output buffer. The output buffer doubles as
+                // inter-stage storage when there is an odd number of stages.
+                StftStage {
+                    pipeline: stage.pipeline,
+                    workgroups: stage.workgroups,
+                    dest_is_output: (stage_count - 1 - index) % 2 == 0,
+                }
             })
             .collect();
 
-        let window_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("wgpu-sdr stft window"),
-            contents: bytemuck::cast_slice(&window),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let twiddle_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("wgpu-sdr stft twiddles"),
-            contents: bytemuck::cast_slice(plan.twiddles()),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let state_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("wgpu-sdr stft overlap state"),
-            contents: &vec![0u8; chunk_size as usize * 4],
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let bind_group_layout = create_bind_group_layout(device);
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("wgpu-sdr stft pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let stage_count = plan.stages().len();
-        let mut stages = Vec::with_capacity(stage_count);
-        for (index, stage) in plan.stages().iter().enumerate() {
-            let source = stage_shader(chunk_size, WORKGROUP_SIZE, index, stage_count, stage, input);
-            let pipeline = create_pipeline(
-                device,
-                &pipeline_layout,
-                &source,
-                &format!("wgpu-sdr stft stage {index}"),
-            );
-            // Alternate destinations so that the last stage always lands in
-            // the caller's output buffer. The output buffer doubles as
-            // inter-stage storage when there is an odd number of stages.
-            let dest_is_output = (stage_count - 1 - index) % 2 == 0;
-            stages.push(StftStage {
-                pipeline,
-                workgroups: stage.groups(chunk_size).div_ceil(WORKGROUP_SIZE),
-                dest_is_output,
-            });
-        }
-
-        let state_source = state_shader(chunk_size, WORKGROUP_SIZE, input);
-        let state_pipeline = create_pipeline(
+        let state_source = shared::state_shader(chunk_size, WORKGROUP_SIZE, input);
+        let state_pipeline = shared::create_pipeline(
             device,
             &pipeline_layout,
             &state_source,
@@ -323,10 +211,10 @@ impl<T> Stft<T> {
             bind_group_layout,
             stages,
             state_pipeline,
-            state_workgroups: (chunk_size / 2).div_ceil(WORKGROUP_SIZE),
-            buffer_alignment: u64::from(limits.min_storage_buffer_offset_alignment),
-            max_frames: limits.max_compute_workgroups_per_dimension,
-            max_binding_size: limits.max_storage_buffer_binding_size,
+            state_workgroups: limits.state_workgroups,
+            buffer_alignment: limits.buffer_alignment,
+            max_frames: limits.max_frames,
+            max_binding_size: limits.max_binding_size,
             _input: PhantomData,
         })
     }
@@ -440,7 +328,7 @@ impl<T> Stft<T> {
         // The typed-slice invariant guarantees that the backing slices hold at
         // least these many bytes, so the shapes are the only length contract.
         let input_bytes = chunks
-            .checked_mul(self.chunk_bytes())
+            .checked_mul(self.chunk_bytes)
             .ok_or(Error::AddressOverflow {
                 what: "input byte length",
             })?;
@@ -521,12 +409,12 @@ impl<T> Stft<T> {
         dest_size: u64,
     ) -> Vec<wgpu::BindGroup> {
         let mut bind_groups = Vec::with_capacity(self.stages.len());
-        let mut source = bind_slice(input, input_size);
+        let mut source = shared::bind_slice(input, input_size);
         for stage in &self.stages {
             let destination = if stage.dest_is_output {
-                bind_slice(output, dest_size)
+                shared::bind_slice(output, dest_size)
             } else {
-                bind_slice(scratch, dest_size)
+                shared::bind_slice(scratch, dest_size)
             };
             bind_groups.push(self.create_bind_group(device, source.clone(), destination.clone()));
             source = destination;
@@ -544,8 +432,8 @@ impl<T> Stft<T> {
     ) -> wgpu::BindGroup {
         self.create_bind_group(
             device,
-            bind_slice(input, input_size),
-            bind_slice(output, dest_size),
+            shared::bind_slice(input, input_size),
+            shared::bind_slice(output, dest_size),
         )
     }
 
@@ -589,29 +477,13 @@ impl<T> Stft<T> {
         slice: &wgpu::BufferSlice<'_>,
         bound_size: u64,
     ) -> Result<()> {
-        if slice.offset() % self.buffer_alignment != 0 {
-            return Err(Error::MisalignedBufferSlice {
-                name,
-                offset: slice.offset(),
-                alignment: self.buffer_alignment,
-            });
-        }
-        let usage = slice.buffer().usage();
-        if !usage.contains(wgpu::BufferUsages::STORAGE) {
-            return Err(Error::MissingBufferUsage {
-                name,
-                required: wgpu::BufferUsages::STORAGE,
-                actual: usage,
-            });
-        }
-        if bound_size > self.max_binding_size {
-            return Err(Error::BufferTooLarge {
-                name,
-                size: bound_size,
-                maximum: self.max_binding_size,
-            });
-        }
-        Ok(())
+        shared::check_bindable(
+            name,
+            slice,
+            bound_size,
+            self.buffer_alignment,
+            self.max_binding_size,
+        )
     }
 }
 
@@ -620,7 +492,7 @@ impl Stft<f32> {
     ///
     /// `chunk_size` must be a power of two and at least 2.
     pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
-        Self::build(device, chunk_size, F32_INPUT)
+        Self::build(device, chunk_size, shared::F32_INPUT)
     }
 }
 
@@ -629,134 +501,14 @@ impl Stft<i8> {
     ///
     /// `chunk_size` must be a power of two and at least 2.
     pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
-        Self::build(device, chunk_size, I8_INPUT)
+        Self::build(device, chunk_size, shared::I8_INPUT)
     }
-}
-
-/// Bind a caller slice's exact region, with an explicit length.
-fn bind_slice<'a>(slice: &wgpu::BufferSlice<'a>, size: u64) -> wgpu::BufferBinding<'a> {
-    wgpu::BufferBinding {
-        buffer: slice.buffer(),
-        offset: slice.offset(),
-        size: NonZeroU64::new(size),
-    }
-}
-
-/// Render the WGSL for one STFT stage.
-///
-/// The first stage fuses overlap assembly, input conversion, and the Hann
-/// window into its loader. The last stage fuses the DC shift and `1/N` scale
-/// into its store. Intermediate stages use plain buffered I/O.
-fn stage_shader(
-    chunk_size: u32,
-    workgroup_size: u32,
-    index: usize,
-    stage_count: usize,
-    stage: &FftStage,
-    input: InputKind,
-) -> String {
-    let first = index == 0;
-    let last = index + 1 == stage_count;
-
-    let mut definitions = String::new();
-    let (load_fn, src_type) = if first {
-        definitions.push_str(input.reader_wgsl);
-        definitions.push('\n');
-        definitions.push_str(STFT_LOAD_DEFINITION);
-        ("load_frame", input.src_wgsl_type)
-    } else {
-        definitions.push_str(PLAIN_LOAD);
-        (PLAIN_LOAD_FN, SRC_TYPE_F32)
-    };
-    definitions.push('\n');
-
-    let store_fn = if last {
-        definitions.push_str(STFT_STORE_DEFINITION);
-        "store_shifted"
-    } else {
-        definitions.push_str(PLAIN_STORE);
-        PLAIN_STORE_FN
-    };
-
-    let fusion = IoFusion {
-        definitions,
-        load: load_fn.to_owned(),
-        store: store_fn.to_owned(),
-        prologue: String::new(),
-        epilogue: String::new(),
-    };
-    render_stage(
-        stage.radix,
-        &StageOptions {
-            chunk_size,
-            workgroup_size,
-            p: stage.p,
-            src_type,
-            fusion: &fusion,
-        },
-    )
-}
-
-/// Render the WGSL that persists the last half-chunk for the next call.
-fn state_shader(chunk_size: u32, workgroup_size: u32, input: InputKind) -> String {
-    render_state_update(&StateUpdateOptions {
-        chunk_size,
-        workgroup_size,
-        src_type: input.src_wgsl_type,
-        read_definition: input.reader_wgsl,
-        read_fn: "read_input_sample",
-        total_samples_expression: input.total_samples_wgsl,
-        prologue: "",
-        epilogue: "",
-    })
-}
-
-fn create_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    };
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("wgpu-sdr stft bind group layout"),
-        entries: &[
-            buffer(0, wgpu::BufferBindingType::Storage { read_only: true }),
-            buffer(1, wgpu::BufferBindingType::Storage { read_only: false }),
-            buffer(2, wgpu::BufferBindingType::Storage { read_only: true }),
-            buffer(3, wgpu::BufferBindingType::Storage { read_only: true }),
-            buffer(4, wgpu::BufferBindingType::Storage { read_only: false }),
-        ],
-    })
-}
-
-fn create_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    source: &str,
-    label: &str,
-) -> wgpu::ComputePipeline {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fft::FftPlan;
 
     fn validate(source: &str) {
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
@@ -777,6 +529,25 @@ mod tests {
         });
     }
 
+    fn stft_stage(
+        chunk: u32,
+        index: usize,
+        count: usize,
+        stage: &crate::fft::FftStage,
+        input: InputKind,
+    ) -> String {
+        shared::stage_shader(
+            chunk,
+            WORKGROUP_SIZE,
+            index,
+            count,
+            stage,
+            input,
+            SHIFTED_STORE_DEFINITION,
+            "store_shifted",
+        )
+    }
+
     #[test]
     fn every_generated_shader_validates() {
         for log2 in 1..=12u32 {
@@ -785,11 +556,19 @@ mod tests {
             let count = plan.stages().len();
 
             for (index, stage) in plan.stages().iter().enumerate() {
-                validate(&stage_shader(chunk, 64, index, count, stage, F32_INPUT));
-                validate(&stage_shader(chunk, 64, index, count, stage, I8_INPUT));
+                validate(&stft_stage(chunk, index, count, stage, shared::F32_INPUT));
+                validate(&stft_stage(chunk, index, count, stage, shared::I8_INPUT));
             }
-            validate(&state_shader(chunk, 64, F32_INPUT));
-            validate(&state_shader(chunk, 64, I8_INPUT));
+            validate(&shared::state_shader(
+                chunk,
+                WORKGROUP_SIZE,
+                shared::F32_INPUT,
+            ));
+            validate(&shared::state_shader(
+                chunk,
+                WORKGROUP_SIZE,
+                shared::I8_INPUT,
+            ));
         }
     }
 
@@ -800,21 +579,20 @@ mod tests {
         let stages = plan.stages();
         assert!(stages.len() > 2, "test needs at least three stages");
 
-        let first = stage_shader(chunk, 64, 0, stages.len(), &stages[0], F32_INPUT);
+        let first = stft_stage(chunk, 0, stages.len(), &stages[0], shared::F32_INPUT);
         assert!(first.contains("fn load_frame"));
         assert!(!first.contains("fn store_shifted"));
 
-        let middle = stage_shader(chunk, 64, 1, stages.len(), &stages[1], F32_INPUT);
+        let middle = stft_stage(chunk, 1, stages.len(), &stages[1], shared::F32_INPUT);
         assert!(!middle.contains("fn load_frame"));
         assert!(!middle.contains("fn store_shifted"));
 
-        let last = stage_shader(
+        let last = stft_stage(
             chunk,
-            64,
             stages.len() - 1,
             stages.len(),
             &stages[stages.len() - 1],
-            F32_INPUT,
+            shared::F32_INPUT,
         );
         assert!(!last.contains("fn load_frame"));
         assert!(last.contains("fn store_shifted"));

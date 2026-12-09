@@ -39,6 +39,7 @@
 //! device's maximum storage-buffer binding size. Shader indices are relative
 //! to the bound slice.
 
+mod shared;
 pub mod stft;
 
 pub use stft::Stft;
