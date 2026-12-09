@@ -150,21 +150,23 @@ pub fn render_named(
 ) -> Result<String, TemplateError> {
     let mut output = String::with_capacity(source.len());
     let mut rest = source;
+    let mut base = 0usize;
 
     while let Some(open) = rest.find("{{") {
+        let at = base + open;
         output.push_str(&rest[..open]);
         let after_open = &rest[open + 2..];
         let Some(close) = after_open.find("}}") else {
             return Err(TemplateError {
                 template: name,
-                kind: TemplateErrorKind::UnclosedPlaceholder { at: open },
+                kind: TemplateErrorKind::UnclosedPlaceholder { at },
             });
         };
         let placeholder = after_open[..close].trim();
         if placeholder.is_empty() {
             return Err(TemplateError {
                 template: name,
-                kind: TemplateErrorKind::EmptyPlaceholder { at: open },
+                kind: TemplateErrorKind::EmptyPlaceholder { at },
             });
         }
         let Some(value) = values.get(placeholder) else {
@@ -172,11 +174,12 @@ pub fn render_named(
                 template: name,
                 kind: TemplateErrorKind::MissingValue {
                     placeholder: placeholder.to_owned(),
-                    at: open,
+                    at,
                 },
             });
         };
         output.push_str(value);
+        base = at + 2 + close + 2;
         rest = &after_open[close + 2..];
     }
 
@@ -292,7 +295,7 @@ mod tests {
             err.kind(),
             &TemplateErrorKind::MissingValue {
                 placeholder: "y".to_owned(),
-                at: 13
+                at: 12
             }
         );
     }

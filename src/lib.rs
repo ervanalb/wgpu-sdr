@@ -92,6 +92,8 @@
 #![warn(rust_2018_idioms)]
 
 pub mod error;
+pub mod fft;
+pub mod kernels;
 pub mod template;
 
 pub use error::{Error, Result};
