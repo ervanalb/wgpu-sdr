@@ -183,11 +183,12 @@ cargo test
 Unit tests pin the FFT plan against a direct DFT and validate every generated
 WGSL module with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga).
 
-Integration tests run the STFT end to end on any available wgpu adapter
-(native or software) and compare against an independent host reference that
-uses [rustfft](https://crates.io/crates/rustfft) for each frame. They skip
-automatically when no adapter is available. Headless Linux works with Mesa's
-llvmpipe through wgpu's GL backend.
+Integration tests run the STFT and reassigned spectrogram end to end on any
+available wgpu adapter (native or software) and compare against an independent
+host reference that uses [rustfft](https://crates.io/crates/rustfft) for each
+frame. The reassigned tests also check that fractional tones, impulses, and
+STFT power land where they should. Tests skip automatically when no adapter is
+available. Headless Linux works with Mesa's llvmpipe through wgpu's GL backend.
 
 The crate itself compiles for `wasm32-unknown-unknown`:
 
