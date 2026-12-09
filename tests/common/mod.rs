@@ -3,52 +3,8 @@
 //! Integration tests in this directory skip themselves when no wgpu adapter is
 //! available, so `cargo test` works on headless CI machines as well.
 
-#![allow(dead_code)]
-
-use std::sync::{Arc, Condvar, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
-
+use pollster::block_on;
 use wgpu_sdr::{Stft, StftInput};
-
-/// Minimal executor, so tests do not need an async runtime dependency.
-pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    struct ThreadWaker {
-        ready: Mutex<bool>,
-        condvar: Condvar,
-    }
-
-    impl Wake for ThreadWaker {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            *self.ready.lock().unwrap() = true;
-            self.condvar.notify_all();
-        }
-    }
-
-    let state = Arc::new(ThreadWaker {
-        ready: Mutex::new(false),
-        condvar: Condvar::new(),
-    });
-    let waker = Waker::from(state.clone());
-    let mut context = Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
-
-    loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => {
-                let mut ready = state.ready.lock().unwrap();
-                while !*ready {
-                    ready = state.condvar.wait(ready).unwrap();
-                }
-                *ready = false;
-            }
-        }
-    }
-}
 
 /// A device and queue, if this machine has a usable adapter.
 pub struct Gpu {
@@ -241,7 +197,7 @@ pub fn check_stft<S: StftInput>(
     samples: &[u8],
     stream: &[(f64, f64)],
 ) {
-    let stft = Stft::<S>::new(&gpu.device, &gpu.queue, chunk).expect("Stft::new");
+    let stft = Stft::<S>::new(&gpu.device, chunk).expect("Stft::new");
     let chunk_bytes = stft.chunk_bytes();
     let input_size = chunks as u64 * chunk_bytes;
     assert_eq!(samples.len() as u64, input_size);

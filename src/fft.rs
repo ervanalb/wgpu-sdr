@@ -49,8 +49,8 @@ pub struct FftStage {
     pub radix: Radix,
     /// Stride parameter for this stage; `p = 4^stage_index`.
     ///
-    /// It is passed to the stage shader's uniform block and also determines
-    /// the stage's twiddle spacing.
+    /// It is baked into the stage shader as the WGSL constant `P` and also
+    /// determines the stage's twiddle spacing.
     pub p: u32,
 }
 

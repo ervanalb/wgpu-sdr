@@ -9,9 +9,10 @@
 //! Every processor follows the same shape.
 //!
 //! - **Construction.** A constructor takes the operation's configuration plus
-//!   `&wgpu::Device` and `&wgpu::Queue`, and builds all pipelines. It returns
-//!   [`crate::Result`] so invalid configurations are reported rather than
-//!   deferred to shader compilation.
+//!   the `&wgpu::Device` (and `&wgpu::Queue` only when uploading initial data
+//!   requires it), and builds all pipelines. It returns [`crate::Result`] so
+//!   invalid configurations are reported rather than deferred to shader
+//!   compilation.
 //! - **Scratch sizing.** If the operation needs scratch memory, it exposes a
 //!   `scratch_size(input_chunks)` method. The size is a function of the input
 //!   length, and scratch contents are never read before being written, so the

@@ -91,7 +91,7 @@ fn state_continuation<S: wgpu_sdr::StftInput>(
     chunks: usize,
     split: usize,
 ) {
-    let stft = Stft::<S>::new(&gpu.device, &gpu.queue, chunk).unwrap();
+    let stft = Stft::<S>::new(&gpu.device, chunk).unwrap();
     let chunk_bytes = stft.chunk_bytes();
 
     let input = gpu.storage_buffer(all_bytes.len() as u64, "input");
@@ -157,7 +157,7 @@ fn stft_accepts_nonzero_but_aligned_slice_offsets() {
 
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
-    let stft = Stft::<ComplexF32>::new(&gpu.device, &gpu.queue, chunk).unwrap();
+    let stft = Stft::<ComplexF32>::new(&gpu.device, chunk).unwrap();
     let chunk_bytes = stft.chunk_bytes();
     let input_size = chunks as u64 * chunk_bytes;
     let output_size = stft.output_size(chunks as u64);
@@ -198,6 +198,56 @@ fn stft_accepts_nonzero_but_aligned_slice_offsets() {
 }
 
 #[test]
+fn stft_reset_state_starts_a_new_stream() {
+    let Some(gpu) = gpu() else { return };
+    let chunk = 16usize;
+    let chunks = 3usize;
+    let samples = f32_samples(chunks * chunk * 2);
+    let stream = stream_f32(&samples);
+
+    let stft = Stft::<ComplexF32>::new(&gpu.device, chunk).unwrap();
+    let input = gpu.storage_buffer(
+        bytemuck::cast_slice::<f32, u8>(&samples).len() as u64,
+        "input",
+    );
+    gpu.queue
+        .write_buffer(&input, 0, bytemuck::cast_slice(&samples));
+    let output = gpu.storage_buffer(stft.output_size(chunks as u64), "output");
+    let scratch = gpu.storage_buffer(stft.scratch_size(chunks as u64).max(4), "scratch");
+
+    // Warm the overlap state with one run, then clear it and run again.
+    for reset in [false, true] {
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("stft reset state"),
+            });
+        if reset {
+            stft.reset_state(&mut encoder);
+        }
+        stft.encode(
+            input.slice(..),
+            output.slice(..),
+            scratch.slice(..),
+            &mut encoder,
+        )
+        .unwrap();
+        gpu.submit(encoder);
+    }
+
+    let actual: Vec<f32> = bytemuck::cast_slice(&gpu.read(&output)).to_vec();
+    let reference = reference_stft(&stream, chunk);
+    let worst = actual
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(&reference)
+        .map(|(a, r)| (a[0] as f64 - r.0).abs().max((a[1] as f64 - r.1).abs()))
+        .fold(0.0f64, f64::max);
+    assert!(worst < 1e-4, "reset_state mismatch, max error {worst:e}");
+}
+
+#[test]
 fn stft_does_not_mutate_the_input() {
     let Some(gpu) = gpu() else { return };
     let chunk = 32usize;
@@ -205,7 +255,7 @@ fn stft_does_not_mutate_the_input() {
     let samples = i8_samples(chunks * chunk * 2);
     let bytes = bytemuck::cast_slice(&samples).to_vec();
 
-    let stft = Stft::<ComplexI8>::new(&gpu.device, &gpu.queue, chunk).unwrap();
+    let stft = Stft::<ComplexI8>::new(&gpu.device, chunk).unwrap();
     let input = gpu.storage_buffer(bytes.len() as u64, "input");
     gpu.queue.write_buffer(&input, 0, &bytes);
     let output = gpu.storage_buffer(stft.output_size(chunks as u64), "output");
@@ -231,7 +281,7 @@ fn stft_does_not_mutate_the_input() {
 #[test]
 fn stft_validates_slices() {
     let Some(gpu) = gpu() else { return };
-    let stft = Stft::<ComplexF32>::new(&gpu.device, &gpu.queue, 64).unwrap();
+    let stft = Stft::<ComplexF32>::new(&gpu.device, 64).unwrap();
     let chunk_bytes = stft.chunk_bytes();
     let output_size = stft.output_size(1);
     let scratch_size = stft.scratch_size(1);
@@ -317,7 +367,7 @@ fn stft_rejects_too_many_frames() {
     if max > 1 << 20 {
         return;
     }
-    let stft = Stft::<ComplexI8>::new(&gpu.device, &gpu.queue, 2).unwrap();
+    let stft = Stft::<ComplexI8>::new(&gpu.device, 2).unwrap();
     let chunks = (u64::from(max) / 2 + 1) as usize;
     let input_bytes = chunks as u64 * stft.chunk_bytes();
     let input = gpu.storage_buffer(input_bytes, "input");

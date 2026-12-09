@@ -52,20 +52,20 @@ use std::num::NonZeroU64;
 use wgpu::util::DeviceExt;
 
 use crate::error::{Error, Result};
-use crate::fft::{FftPlan, Radix};
+use crate::fft::{FftPlan, FftStage};
 use crate::kernels::{
-    FftStageKernel, IoFusion, PLAIN_LOAD, PLAIN_LOAD_FN, PLAIN_STORE, PLAIN_STORE_FN, R2_STAGE,
-    R4_STAGE, SRC_TYPE_F32, SRC_TYPE_I8, StageOptions, StateUpdateOptions, render_state_update,
+    IoFusion, PLAIN_LOAD, PLAIN_LOAD_FN, PLAIN_STORE, PLAIN_STORE_FN, SRC_TYPE_F32, SRC_TYPE_I8,
+    StageOptions, StateUpdateOptions, render_stage, render_state_update,
 };
-
-/// Size of one stage-parameter block in the uniform buffer.
-const PARAMS_SIZE: u64 = 16;
 
 /// Bytes per `f32` scalar.
 const F32_BYTES: u64 = 4;
 
 /// Bytes per complex `f32` sample.
 const COMPLEX_F32_BYTES: u64 = 2 * F32_BYTES;
+
+/// Default compute workgroup size.
+const DEFAULT_WORKGROUP: u32 = 64;
 
 /// Marker for processors whose input is complex `f32`.
 ///
@@ -89,8 +89,6 @@ mod sealed {
 /// This trait is sealed: the processor is defined for complex `i8`
 /// ([`ComplexI8`]) and complex `f32` ([`ComplexF32`]) only.
 pub trait StftInput: sealed::Sealed {
-    /// Human-readable name, used in diagnostics.
-    const NAME: &'static str;
     /// Bytes per complex sample in the input buffer.
     const SAMPLE_BYTES: u64;
     /// WGSL type of the shader's read-only input binding.
@@ -98,43 +96,36 @@ pub trait StftInput: sealed::Sealed {
     /// WGSL function that reads one complex sample relative to the start of
     /// the bound source slice.
     #[doc(hidden)]
-    fn reader_definition() -> &'static str;
+    const READER_WGSL: &'static str;
     /// WGSL expression for the number of complex samples in the bound source
     /// slice.
     #[doc(hidden)]
-    fn total_samples_expression() -> &'static str;
+    const TOTAL_SAMPLES_WGSL: &'static str;
 }
 
 impl sealed::Sealed for ComplexF32 {}
 
 impl StftInput for ComplexF32 {
-    const NAME: &'static str = "complex f32";
     const SAMPLE_BYTES: u64 = COMPLEX_F32_BYTES;
     const SRC_WGSL_TYPE: &'static str = SRC_TYPE_F32;
 
-    fn reader_definition() -> &'static str {
-        r#"
+    const READER_WGSL: &'static str = r#"
 fn read_input_sample(sample: u32) -> vec2<f32> {
     let base = sample * 2u;
     return vec2<f32>(src[base], src[base + 1u]);
 }
-"#
-    }
+"#;
 
-    fn total_samples_expression() -> &'static str {
-        "arrayLength(&src) / 2u"
-    }
+    const TOTAL_SAMPLES_WGSL: &'static str = "arrayLength(&src) / 2u";
 }
 
 impl sealed::Sealed for ComplexI8 {}
 
 impl StftInput for ComplexI8 {
-    const NAME: &'static str = "complex i8";
     const SAMPLE_BYTES: u64 = 2;
     const SRC_WGSL_TYPE: &'static str = SRC_TYPE_I8;
 
-    fn reader_definition() -> &'static str {
-        r#"
+    const READER_WGSL: &'static str = r#"
 fn read_input_byte(byte: u32) -> f32 {
     let word = src[byte >> 2u];
     let shift = (byte & 3u) * 8u;
@@ -146,12 +137,9 @@ fn read_input_sample(sample: u32) -> vec2<f32> {
     let byte = sample << 1u;
     return vec2<f32>(read_input_byte(byte), read_input_byte(byte + 1u));
 }
-"#
-    }
+"#;
 
-    fn total_samples_expression() -> &'static str {
-        "arrayLength(&src) * 2u"
-    }
+    const TOTAL_SAMPLES_WGSL: &'static str = "arrayLength(&src) * 2u";
 }
 
 /// WGSL fragment that assembles one windowed sample of an output frame.
@@ -200,7 +188,9 @@ pub struct StftOptions {
 
 impl Default for StftOptions {
     fn default() -> Self {
-        Self { workgroup_size: 64 }
+        Self {
+            workgroup_size: DEFAULT_WORKGROUP,
+        }
     }
 }
 
@@ -215,7 +205,7 @@ impl Default for StftOptions {
 /// use wgpu_sdr::{ComplexI8, Stft};
 ///
 /// # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
-/// let stft = Stft::<ComplexI8>::new(device, queue, 512)?;
+/// let stft = Stft::<ComplexI8>::new(device, 512)?;
 /// let chunks = input.size() as usize / stft.chunk_bytes() as usize;
 /// let output = device.create_buffer(&wgpu::BufferDescriptor {
 ///     label: Some("stft output"),
@@ -239,7 +229,6 @@ impl Default for StftOptions {
 #[derive(Debug)]
 pub struct Stft<S: StftInput> {
     device: wgpu::Device,
-    queue: wgpu::Queue,
     plan: FftPlan,
     chunk_size: u32,
     workgroup_size: u32,
@@ -249,10 +238,8 @@ pub struct Stft<S: StftInput> {
     bind_group_layout: wgpu::BindGroupLayout,
     stages: Vec<StftStage>,
     state_pipeline: wgpu::ComputePipeline,
-    /// Per-stage uniform entries (`p`), written once at construction.
-    stage_params: wgpu::Buffer,
-    /// Aligned stride of one entry in `stage_params`.
-    uniform_stride: u64,
+    /// Workgroups in the state-update dispatch (fixed by the chunk size).
+    state_workgroups: u32,
     /// Required alignment of caller slice offsets for storage bindings.
     buffer_alignment: u64,
     max_frames: u32,
@@ -269,25 +256,24 @@ pub type StftF32 = Stft<ComplexF32>;
 #[derive(Debug)]
 struct StftStage {
     pipeline: wgpu::ComputePipeline,
-    groups: u32,
+    workgroups: u32,
     dest_is_output: bool,
 }
 
 impl<S: StftInput> Stft<S> {
     /// The default workgroup size used by [`Stft::new`].
-    pub const DEFAULT_WORKGROUP_SIZE: u32 = 64;
+    pub const DEFAULT_WORKGROUP_SIZE: u32 = DEFAULT_WORKGROUP;
 
     /// Build an STFT processor with the default options.
     ///
     /// `chunk_size` must be a power of two and at least 2.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, chunk_size: usize) -> Result<Self> {
-        Self::with_options(device, queue, chunk_size, StftOptions::default())
+    pub fn new(device: &wgpu::Device, chunk_size: usize) -> Result<Self> {
+        Self::with_options(device, chunk_size, StftOptions::default())
     }
 
     /// Build an STFT processor with explicit options.
     pub fn with_options(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         chunk_size: usize,
         options: StftOptions,
     ) -> Result<Self> {
@@ -364,7 +350,7 @@ impl<S: StftInput> Stft<S> {
                 options.workgroup_size,
                 index,
                 stage_count,
-                stage.radix,
+                stage,
             );
             let pipeline = create_pipeline(
                 device,
@@ -378,7 +364,7 @@ impl<S: StftInput> Stft<S> {
             let dest_is_output = (stage_count - 1 - index) % 2 == 0;
             stages.push(StftStage {
                 pipeline,
-                groups: stage.groups(chunk_size),
+                workgroups: stage.groups(chunk_size).div_ceil(options.workgroup_size),
                 dest_is_output,
             });
         }
@@ -391,23 +377,8 @@ impl<S: StftInput> Stft<S> {
             "wgpu-sdr stft state update",
         );
 
-        // Stage parameters are static: each entry carries only the stage's
-        // `p` value, so one persistent uniform buffer serves every call.
-        let uniform_stride = u64::from(limits.min_uniform_buffer_offset_alignment).max(PARAMS_SIZE);
-        let mut params_bytes = vec![0u8; stage_count * uniform_stride as usize];
-        for (index, stage) in plan.stages().iter().enumerate() {
-            let at = index * uniform_stride as usize + 8;
-            params_bytes[at..at + 4].copy_from_slice(&stage.p.to_le_bytes());
-        }
-        let stage_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("wgpu-sdr stft stage params"),
-            contents: &params_bytes,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
         Ok(Self {
             device: device.clone(),
-            queue: queue.clone(),
             plan,
             chunk_size,
             workgroup_size: options.workgroup_size,
@@ -417,8 +388,7 @@ impl<S: StftInput> Stft<S> {
             bind_group_layout,
             stages,
             state_pipeline,
-            stage_params,
-            uniform_stride,
+            state_workgroups: (chunk_size / 2).div_ceil(options.workgroup_size),
             buffer_alignment: u64::from(limits.min_storage_buffer_offset_alignment),
             max_frames: limits.max_compute_workgroups_per_dimension,
             max_binding_size: limits.max_storage_buffer_binding_size,
@@ -485,11 +455,11 @@ impl<S: StftInput> Stft<S> {
 
     /// Zero the overlap state so that the next call starts a new stream.
     ///
-    /// Like any queue write, this is ordered on the queue timeline. Call it
-    /// before encoding work that must see the cleared state.
-    pub fn reset_state(&self) {
-        let zeros = vec![0u8; self.state.size() as usize];
-        self.queue.write_buffer(&self.state, 0, &zeros);
+    /// Records a clear into `encoder`; nothing is submitted. Encode it after
+    /// any work whose state update should be discarded and before the next
+    /// [`Stft::encode`].
+    pub fn reset_state(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.clear_buffer(&self.state, 0, None);
     }
 
     /// Record the STFT into `encoder`.
@@ -549,28 +519,10 @@ impl<S: StftInput> Stft<S> {
         let use_scratch = self.stages.len() > 1;
         let required_scratch = self.scratch_size(chunks);
 
-        check_slice(
-            "input",
-            &input,
-            self.buffer_alignment,
-            input_size,
-            self.max_binding_size,
-        )?;
-        check_slice(
-            "output",
-            &output,
-            self.buffer_alignment,
-            required_output,
-            self.max_binding_size,
-        )?;
+        self.check_slice("input", &input, input_size)?;
+        self.check_slice("output", &output, required_output)?;
         if use_scratch {
-            check_slice(
-                "scratch",
-                &scratch,
-                self.buffer_alignment,
-                required_scratch,
-                self.max_binding_size,
-            )?;
+            self.check_slice("scratch", &scratch, required_scratch)?;
         }
 
         // Shader indices are relative to the bound slice, so the only 32-bit
@@ -599,13 +551,13 @@ impl<S: StftInput> Stft<S> {
         for (stage, bind_group) in self.stages.iter().zip(&bind_groups) {
             pass.set_pipeline(&stage.pipeline);
             pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(stage.groups.div_ceil(self.workgroup_size), frames as u32, 1);
+            pass.dispatch_workgroups(stage.workgroups, frames as u32, 1);
         }
 
         // Save the second half of the last chunk for the next call.
         pass.set_pipeline(&self.state_pipeline);
         pass.set_bind_group(0, &state_bind_group, &[]);
-        pass.dispatch_workgroups((self.chunk_size / 2).div_ceil(self.workgroup_size), 1, 1);
+        pass.dispatch_workgroups(self.state_workgroups, 1, 1);
         drop(pass);
 
         Ok(())
@@ -620,18 +572,14 @@ impl<S: StftInput> Stft<S> {
         dest_size: u64,
     ) -> Vec<wgpu::BindGroup> {
         let mut bind_groups = Vec::with_capacity(self.stages.len());
-        let mut source = SliceBinding::new(input, input_size);
-        for (index, stage) in self.stages.iter().enumerate() {
+        let mut source = bind_slice(input, input_size);
+        for stage in &self.stages {
             let destination = if stage.dest_is_output {
-                SliceBinding::new(output, dest_size)
+                bind_slice(output, dest_size)
             } else {
-                SliceBinding::new(scratch, dest_size)
+                bind_slice(scratch, dest_size)
             };
-            bind_groups.push(self.create_bind_group(
-                index as u64 * self.uniform_stride,
-                source,
-                destination,
-            ));
+            bind_groups.push(self.create_bind_group(source.clone(), destination.clone()));
             source = destination;
         }
         bind_groups
@@ -644,18 +592,13 @@ impl<S: StftInput> Stft<S> {
         input_size: u64,
         dest_size: u64,
     ) -> wgpu::BindGroup {
-        self.create_bind_group(
-            0,
-            SliceBinding::new(input, input_size),
-            SliceBinding::new(output, dest_size),
-        )
+        self.create_bind_group(bind_slice(input, input_size), bind_slice(output, dest_size))
     }
 
     fn create_bind_group(
         &self,
-        params_offset: u64,
-        source: SliceBinding<'_>,
-        destination: SliceBinding<'_>,
+        source: wgpu::BufferBinding<'_>,
+        destination: wgpu::BufferBinding<'_>,
     ) -> wgpu::BindGroup {
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("wgpu-sdr stft bind group"),
@@ -663,49 +606,73 @@ impl<S: StftInput> Stft<S> {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.stage_params,
-                        offset: params_offset,
-                        size: NonZeroU64::new(PARAMS_SIZE),
-                    }),
+                    resource: wgpu::BindingResource::Buffer(source),
                 },
-                buffer_entry(1, source),
-                buffer_entry(2, destination),
                 wgpu::BindGroupEntry {
-                    binding: 3,
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(destination),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
                     resource: self.twiddles.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 4,
+                    binding: 3,
                     resource: self.window.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 5,
+                    binding: 4,
                     resource: self.state.as_entire_binding(),
                 },
             ],
         })
     }
-}
 
-/// A concrete buffer region passed to a storage binding.
-///
-/// Bindings refer to the caller's slice itself (offset and size), so shader
-/// indices are relative to the slice and no byte-offset uniforms are needed.
-#[derive(Debug, Clone, Copy)]
-struct SliceBinding<'a> {
-    buffer: &'a wgpu::Buffer,
-    offset: u64,
-    size: u64,
-}
-
-impl<'a> SliceBinding<'a> {
-    fn new(slice: &wgpu::BufferSlice<'a>, size: u64) -> Self {
-        Self {
-            buffer: slice.buffer(),
-            offset: slice.offset(),
-            size,
+    fn check_slice(
+        &self,
+        name: &'static str,
+        slice: &wgpu::BufferSlice<'_>,
+        required: u64,
+    ) -> Result<()> {
+        if slice.offset() % self.buffer_alignment != 0 {
+            return Err(Error::MisalignedBufferSlice {
+                name,
+                offset: slice.offset(),
+                alignment: self.buffer_alignment,
+            });
         }
+        if slice.size() < required {
+            return Err(Error::BufferSliceTooSmall {
+                name,
+                required,
+                actual: slice.size(),
+            });
+        }
+        let usage = slice.buffer().usage();
+        if !usage.contains(wgpu::BufferUsages::STORAGE) {
+            return Err(Error::MissingBufferUsage {
+                name,
+                required: wgpu::BufferUsages::STORAGE,
+                actual: usage,
+            });
+        }
+        if required > self.max_binding_size {
+            return Err(Error::BufferTooLarge {
+                name,
+                size: required,
+                maximum: self.max_binding_size,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Bind a caller slice's exact region, with an explicit length.
+fn bind_slice<'a>(slice: &wgpu::BufferSlice<'a>, size: u64) -> wgpu::BufferBinding<'a> {
+    wgpu::BufferBinding {
+        buffer: slice.buffer(),
+        offset: slice.offset(),
+        size: NonZeroU64::new(size),
     }
 }
 
@@ -719,14 +686,14 @@ fn stage_shader<S: StftInput>(
     workgroup_size: u32,
     index: usize,
     stage_count: usize,
-    radix: Radix,
+    stage: &FftStage,
 ) -> String {
     let first = index == 0;
     let last = index + 1 == stage_count;
 
     let mut definitions = String::new();
     let (load_fn, src_type) = if first {
-        definitions.push_str(S::reader_definition());
+        definitions.push_str(S::READER_WGSL);
         definitions.push('\n');
         definitions.push_str(STFT_LOAD_DEFINITION);
         ("load_frame", S::SRC_WGSL_TYPE)
@@ -751,16 +718,16 @@ fn stage_shader<S: StftInput>(
         prologue: String::new(),
         epilogue: String::new(),
     };
-    let kernel: FftStageKernel = match radix {
-        Radix::Four => R4_STAGE,
-        Radix::Two => R2_STAGE,
-    };
-    kernel.render(&StageOptions {
-        chunk_size,
-        workgroup_size,
-        src_type,
-        fusion: &fusion,
-    })
+    render_stage(
+        stage.radix,
+        &StageOptions {
+            chunk_size,
+            workgroup_size,
+            p: stage.p,
+            src_type,
+            fusion: &fusion,
+        },
+    )
 }
 
 /// Render the WGSL that persists the last half-chunk for the next call.
@@ -769,62 +736,12 @@ fn state_shader<S: StftInput>(chunk_size: u32, workgroup_size: u32) -> String {
         chunk_size,
         workgroup_size,
         src_type: S::SRC_WGSL_TYPE,
-        read_definition: S::reader_definition(),
+        read_definition: S::READER_WGSL,
         read_fn: "read_input_sample",
-        total_samples_expression: S::total_samples_expression(),
+        total_samples_expression: S::TOTAL_SAMPLES_WGSL,
         prologue: "",
         epilogue: "",
     })
-}
-
-fn check_slice(
-    name: &'static str,
-    slice: &wgpu::BufferSlice<'_>,
-    alignment: u64,
-    required: u64,
-    max_binding_size: u64,
-) -> Result<()> {
-    if slice.offset() % alignment != 0 {
-        return Err(Error::MisalignedBufferSlice {
-            name,
-            offset: slice.offset(),
-            alignment,
-        });
-    }
-    if slice.size() < required {
-        return Err(Error::BufferSliceTooSmall {
-            name,
-            required,
-            actual: slice.size(),
-        });
-    }
-    let usage = slice.buffer().usage();
-    if !usage.contains(wgpu::BufferUsages::STORAGE) {
-        return Err(Error::MissingBufferUsage {
-            name,
-            required: wgpu::BufferUsages::STORAGE,
-            actual: usage,
-        });
-    }
-    if required > max_binding_size {
-        return Err(Error::BufferTooLarge {
-            name,
-            size: required,
-            maximum: max_binding_size,
-        });
-    }
-    Ok(())
-}
-
-fn buffer_entry<'a>(binding: u32, slice: SliceBinding<'a>) -> wgpu::BindGroupEntry<'a> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-            buffer: slice.buffer,
-            offset: slice.offset,
-            size: NonZeroU64::new(slice.size),
-        }),
-    }
 }
 
 fn create_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -841,12 +758,11 @@ fn create_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("wgpu-sdr stft bind group layout"),
         entries: &[
-            buffer(0, wgpu::BufferBindingType::Uniform),
-            buffer(1, wgpu::BufferBindingType::Storage { read_only: true }),
-            buffer(2, wgpu::BufferBindingType::Storage { read_only: false }),
+            buffer(0, wgpu::BufferBindingType::Storage { read_only: true }),
+            buffer(1, wgpu::BufferBindingType::Storage { read_only: false }),
+            buffer(2, wgpu::BufferBindingType::Storage { read_only: true }),
             buffer(3, wgpu::BufferBindingType::Storage { read_only: true }),
-            buffer(4, wgpu::BufferBindingType::Storage { read_only: true }),
-            buffer(5, wgpu::BufferBindingType::Storage { read_only: false }),
+            buffer(4, wgpu::BufferBindingType::Storage { read_only: false }),
         ],
     })
 }
@@ -902,20 +818,8 @@ mod tests {
             let count = plan.stages().len();
 
             for (index, stage) in plan.stages().iter().enumerate() {
-                validate(&stage_shader::<ComplexF32>(
-                    chunk,
-                    64,
-                    index,
-                    count,
-                    stage.radix,
-                ));
-                validate(&stage_shader::<ComplexI8>(
-                    chunk,
-                    64,
-                    index,
-                    count,
-                    stage.radix,
-                ));
+                validate(&stage_shader::<ComplexF32>(chunk, 64, index, count, stage));
+                validate(&stage_shader::<ComplexI8>(chunk, 64, index, count, stage));
             }
             validate(&state_shader::<ComplexF32>(chunk, 64));
             validate(&state_shader::<ComplexI8>(chunk, 64));
@@ -925,18 +829,25 @@ mod tests {
     #[test]
     fn fusions_are_attached_to_the_right_stages() {
         let chunk = 256;
-        let count = FftPlan::new(chunk).unwrap().stages().len();
-        assert!(count > 2, "test needs at least three stages");
+        let plan = FftPlan::new(chunk).unwrap();
+        let stages = plan.stages();
+        assert!(stages.len() > 2, "test needs at least three stages");
 
-        let first = stage_shader::<ComplexF32>(chunk, 64, 0, count, Radix::Four);
+        let first = stage_shader::<ComplexF32>(chunk, 64, 0, stages.len(), &stages[0]);
         assert!(first.contains("fn load_frame"));
         assert!(!first.contains("fn store_shifted"));
 
-        let middle = stage_shader::<ComplexF32>(chunk, 64, 1, count, Radix::Four);
+        let middle = stage_shader::<ComplexF32>(chunk, 64, 1, stages.len(), &stages[1]);
         assert!(!middle.contains("fn load_frame"));
         assert!(!middle.contains("fn store_shifted"));
 
-        let last = stage_shader::<ComplexF32>(chunk, 64, count - 1, count, Radix::Four);
+        let last = stage_shader::<ComplexF32>(
+            chunk,
+            64,
+            stages.len() - 1,
+            stages.len(),
+            &stages[stages.len() - 1],
+        );
         assert!(!last.contains("fn load_frame"));
         assert!(last.contains("fn store_shifted"));
     }

@@ -4,7 +4,7 @@
 //! WGSL source template assembled with Rust's [`format!`]. The slots let a
 //! caller:
 //!
-//! - set compile-time parameters (`{chunk_size}`, `{workgroup_size}`),
+//! - set compile-time parameters (`{chunk_size}`, `{workgroup_size}`, `{p}`),
 //! - inject helper definitions before the kernel (`{definitions}`), which is
 //!   how operations are *fused*: the STFT's first stage, for example, replaces
 //!   the plain buffer reader with a reader that assembles overlapping frames
@@ -19,15 +19,20 @@
 //! # Usage
 //!
 //! ```
-//! use wgpu_sdr::kernels::{FftStageKernel, IoFusion, StageOptions, R4_STAGE};
+//! use wgpu_sdr::fft::Radix;
+//! use wgpu_sdr::kernels::{render_stage, IoFusion, StageOptions};
 //!
 //! let fusion = IoFusion::plain();
-//! let source = R4_STAGE.render(&StageOptions {
-//!     chunk_size: 1024,
-//!     workgroup_size: 64,
-//!     src_type: "array<f32>",
-//!     fusion: &fusion,
-//! });
+//! let source = render_stage(
+//!     Radix::Four,
+//!     &StageOptions {
+//!         chunk_size: 1024,
+//!         workgroup_size: 64,
+//!         p: 1,
+//!         src_type: "array<f32>",
+//!         fusion: &fusion,
+//!     },
+//! );
 //! assert!(source.contains("@workgroup_size(64, 1, 1)"));
 //! ```
 //!
@@ -38,9 +43,9 @@ use crate::fft::Radix;
 
 /// Read-only storage binding holding the input of a first FFT stage.
 ///
-/// A kernel template's `{src_type}` slot is replaced with the
-/// WGSL element type of this binding: `array<f32>` for complex `f32` input or
-/// `array<u32>` for packed complex `i8` input.
+/// A kernel template's `{src_type}` slot is replaced with the WGSL element
+/// type of this binding: `array<f32>` for complex `f32` input or `array<u32>`
+/// for packed complex `i8` input.
 pub const SRC_TYPE_F32: &str = "array<f32>";
 /// See [`SRC_TYPE_F32`].
 pub const SRC_TYPE_I8: &str = "array<u32>";
@@ -131,6 +136,11 @@ pub struct StageOptions<'a> {
     pub chunk_size: u32,
     /// Compute workgroup size in the `x` dimension.
     pub workgroup_size: u32,
+    /// Stockham stride parameter for this stage (`4^stage_index`).
+    ///
+    /// Baked into the shader as `const P`, so every stage has a fully static
+    /// kernel and no runtime uniforms are needed.
+    pub p: u32,
     /// WGSL type of the read-only `src` binding, [`SRC_TYPE_F32`] or
     /// [`SRC_TYPE_I8`].
     pub src_type: &'a str,
@@ -138,63 +148,32 @@ pub struct StageOptions<'a> {
     pub fusion: &'a IoFusion,
 }
 
-/// A Stockham FFT stage kernel template.
-#[derive(Debug, Clone, Copy)]
-pub struct FftStageKernel {
-    name: &'static str,
-    radix: Radix,
-}
-
-/// Radix-4 FFT stage kernel.
-pub const R4_STAGE: FftStageKernel = FftStageKernel {
-    name: "fft_stage_r4",
-    radix: Radix::Four,
-};
-
-/// Radix-2 FFT stage kernel, used as the final stage when `log2(N)` is odd.
-pub const R2_STAGE: FftStageKernel = FftStageKernel {
-    name: "fft_stage_r2",
-    radix: Radix::Two,
-};
-
-impl FftStageKernel {
-    /// Diagnostic name of this kernel.
-    pub const fn name(&self) -> &'static str {
-        self.name
-    }
-
-    /// Butterfly radix.
-    pub const fn radix(&self) -> Radix {
-        self.radix
-    }
-
-    /// Render a complete WGSL module for this stage.
-    ///
-    /// The generated module expects these bindings, all in group 0:
-    ///
-    /// | binding | type | contents |
-    /// |---------|------|----------|
-    /// | 0 | `uniform vec4<u32>` | `z` is the stage parameter `p`; other components are unused |
-    /// | 1 | `storage read` | source complex samples (the bound slice itself) |
-    /// | 2 | `storage read_write` | destination complex samples (the bound slice itself) |
-    /// | 3 | `storage read` | twiddle factors (interleaved complex) |
-    /// | 4 | `storage read` | window (interleaved real, may be unused) |
-    /// | 5 | `storage read_write` | overlap state (may be unused) |
-    ///
-    /// `gid.y` is the frame index and `gid.x` selects a butterfly group.
-    pub fn render(&self, options: &StageOptions<'_>) -> String {
-        let mut source = header(
-            options.src_type,
-            options.chunk_size,
-            &options.fusion.definitions,
-        );
-        let body = match self.radix {
-            Radix::Four => r4_body(options),
-            Radix::Two => r2_body(options),
-        };
-        source.push_str(&body);
-        source
-    }
+/// Render a complete WGSL module for one FFT stage.
+///
+/// The generated module expects these bindings, all in group 0:
+///
+/// | binding | type | contents |
+/// |---------|------|----------|
+/// | 0 | `storage read` | source complex samples (the bound slice itself) |
+/// | 1 | `storage read_write` | destination complex samples (the bound slice itself) |
+/// | 2 | `storage read` | twiddle factors (interleaved complex) |
+/// | 3 | `storage read` | window (interleaved real, may be unused) |
+/// | 4 | `storage read_write` | overlap state (may be unused) |
+///
+/// `gid.y` is the frame index and `gid.x` selects a butterfly group. The
+/// stage's transform length and stride are compile-time constants.
+pub fn render_stage(radix: Radix, options: &StageOptions<'_>) -> String {
+    let mut source = header(
+        options.src_type,
+        options.chunk_size,
+        &options.fusion.definitions,
+    );
+    let body = match radix {
+        Radix::Four => r4_body(options),
+        Radix::Two => r2_body(options),
+    };
+    source.push_str(&body);
+    source
 }
 
 /// Options for rendering the overlap-state update kernel.
@@ -225,7 +204,7 @@ pub struct StateUpdateOptions<'a> {
 ///
 /// The source binding is the caller's input slice. The kernel derives the
 /// slice's length with `arrayLength`, locates the final `N / 2` samples, and
-/// writes them to binding 5.
+/// writes them to binding 4.
 pub fn render_state_update(options: &StateUpdateOptions<'_>) -> String {
     let mut source = header(
         options.src_type,
@@ -243,12 +222,11 @@ fn header(src_type: &str, chunk_size: u32, definitions: &str) -> String {
     format!(
         r#"
 // Generated by wgpu-sdr.
-@group(0) @binding(0) var<uniform> params: vec4<u32>;
-@group(0) @binding(1) var<storage, read> src: {src_type};
-@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
-@group(0) @binding(3) var<storage, read> twiddles: array<f32>;
-@group(0) @binding(4) var<storage, read> window: array<f32>;
-@group(0) @binding(5) var<storage, read_write> state: array<vec2<f32>>;
+@group(0) @binding(0) var<storage, read> src: {src_type};
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(2) var<storage, read> twiddles: array<f32>;
+@group(0) @binding(3) var<storage, read> window: array<f32>;
+@group(0) @binding(4) var<storage, read_write> state: array<vec2<f32>>;
 
 const N: u32 = {chunk_size}u;
 
@@ -264,6 +242,8 @@ fn cmul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {{
 fn r4_body(options: &StageOptions<'_>) -> String {
     format!(
         r#"
+const P: u32 = {p}u;
+
 @compute @workgroup_size({workgroup_size}, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     {prologue}
@@ -272,12 +252,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let quarter_n = N >> 2u;
     if (tid >= quarter_n) {{ return; }}
 
-    let p = params.z;
-    let four_p = p << 2u;
-    let k = tid % p;
-    let j = tid / p;
+    let four_p = P << 2u;
+    let k = tid % P;
+    let j = tid / P;
 
-    let i0 = j * p + k;
+    let i0 = j * P + k;
     let i1 = i0 + quarter_n;
     let i2 = i1 + quarter_n;
     let i3 = i2 + quarter_n;
@@ -287,7 +266,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     var x2 = {load_fn}(frame, i2);
     var x3 = {load_fn}(frame, i3);
 
-    let stride = quarter_n / p;
+    let stride = quarter_n / P;
     let tw = k * stride;
     x1 = cmul(vec2<f32>(twiddles[2u * tw], twiddles[2u * tw + 1u]), x1);
     x2 = cmul(vec2<f32>(twiddles[4u * tw], twiddles[4u * tw + 1u]), x2);
@@ -305,12 +284,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 
     let d_base = j * four_p + k;
     {store_fn}(frame, d_base, y0);
-    {store_fn}(frame, d_base + p, y1);
-    {store_fn}(frame, d_base + 2u * p, y2);
-    {store_fn}(frame, d_base + 3u * p, y3);
+    {store_fn}(frame, d_base + P, y1);
+    {store_fn}(frame, d_base + 2u * P, y2);
+    {store_fn}(frame, d_base + 3u * P, y3);
     {epilogue}
 }}
 "#,
+        p = options.p,
         workgroup_size = options.workgroup_size,
         prologue = options.fusion.prologue,
         load_fn = options.fusion.load,
@@ -322,6 +302,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 fn r2_body(options: &StageOptions<'_>) -> String {
     format!(
         r#"
+const P: u32 = {p}u;
+
 @compute @workgroup_size({workgroup_size}, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     {prologue}
@@ -330,26 +312,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let half_n = N >> 1u;
     if (tid >= half_n) {{ return; }}
 
-    let p = params.z;
-    let k = tid % p;
-    let j = tid / p;
+    let k = tid % P;
+    let j = tid / P;
 
-    let i0 = j * p + k;
+    let i0 = j * P + k;
     let i1 = i0 + half_n;
 
     var x0 = {load_fn}(frame, i0);
     var x1 = {load_fn}(frame, i1);
 
-    let stride = half_n / p;
+    let stride = half_n / P;
     let tw = k * stride;
     x1 = cmul(vec2<f32>(twiddles[2u * tw], twiddles[2u * tw + 1u]), x1);
 
-    let d_base = j * 2u * p + k;
+    let d_base = j * 2u * P + k;
     {store_fn}(frame, d_base, x0 + x1);
-    {store_fn}(frame, d_base + p, x0 - x1);
+    {store_fn}(frame, d_base + P, x0 - x1);
     {epilogue}
 }}
 "#,
+        p = options.p,
         workgroup_size = options.workgroup_size,
         prologue = options.fusion.prologue,
         load_fn = options.fusion.load,
@@ -412,11 +394,29 @@ mod tests {
             let options = StageOptions {
                 chunk_size: n,
                 workgroup_size: 64,
+                p: 1,
                 src_type: SRC_TYPE_F32,
                 fusion: &fusion,
             };
-            validate(&R4_STAGE.render(&options));
-            validate(&R2_STAGE.render(&options));
+            validate(&render_stage(Radix::Four, &options));
+            validate(&render_stage(Radix::Two, &options));
+        }
+    }
+
+    #[test]
+    fn stage_stride_is_a_compile_time_constant() {
+        let fusion = IoFusion::plain();
+        for p in [1u32, 4, 16, 256] {
+            let options = StageOptions {
+                chunk_size: 1024,
+                workgroup_size: 64,
+                p,
+                src_type: SRC_TYPE_F32,
+                fusion: &fusion,
+            };
+            let source = render_stage(Radix::Four, &options);
+            assert!(source.contains(&format!("const P: u32 = {p}u;")));
+            assert!(!source.contains("var<uniform>"));
         }
     }
 
@@ -476,11 +476,12 @@ fn load_frame(frame: u32, index: u32) -> vec2<f32> {
                 let options = StageOptions {
                     chunk_size: n,
                     workgroup_size: 32,
+                    p: 1,
                     src_type,
                     fusion: &fusion,
                 };
-                validate(&R4_STAGE.render(&options));
-                validate(&R2_STAGE.render(&options));
+                validate(&render_stage(Radix::Four, &options));
+                validate(&render_stage(Radix::Two, &options));
             }
         }
     }

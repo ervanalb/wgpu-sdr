@@ -32,8 +32,8 @@
 //!
 //! Processors follow a uniform shape:
 //!
-//! - a constructor taking the operation's configuration plus `&Device` and
-//!   `&Queue`,
+//! - a constructor taking the operation's configuration plus the `&Device`
+//!   (and `&Queue` only when uploading initial data requires it),
 //! - [`Stft::scratch_size`] (and similar helpers) to size a scratch buffer,
 //! - `encode(input, output, scratch, &mut CommandEncoder)`, which validates
 //!   the buffer slices and records every dispatch into the caller's encoder.
@@ -51,7 +51,7 @@
 //!
 //! # async fn example(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu_sdr::Result<()> {
 //! // A 1024-point complex STFT over f32 samples.
-//! let stft = Stft::<ComplexF32>::new(device, queue, 1024)?;
+//! let stft = Stft::<ComplexF32>::new(device, 1024)?;
 //!
 //! // Caller-owned buffers; only `encode` ties them to an operation.
 //! let input = device.create_buffer(&wgpu::BufferDescriptor {
