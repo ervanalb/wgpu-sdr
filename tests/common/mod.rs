@@ -4,7 +4,7 @@
 //! available, so `cargo test` works on headless CI machines as well.
 
 use pollster::block_on;
-use wgpu_sdr::{Stft, StftInput, TypedBufferSlice};
+use wgpu_sdr::{Complex, Stft, TypedBufferSlice, TypedElement};
 
 /// Try to create a device and queue. Returns `None` when no adapter is
 /// available, which makes tests skip rather than fail.
@@ -179,15 +179,17 @@ pub fn f32_samples(count: usize) -> Vec<f32> {
 ///
 /// `samples` are the raw input bytes and `stream` is the same data converted
 /// to the host reference representation.
-pub fn check_stft<S: StftInput>(
+pub fn check_stft<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    stft: &Stft<T>,
     chunk: usize,
     chunks: usize,
     samples: &[u8],
     stream: &[(f64, f64)],
-) {
-    let stft = Stft::<S>::new(device, chunk).expect("Stft::new");
+) where
+    Complex<T>: TypedElement,
+{
     let chunk_bytes = stft.chunk_bytes();
     let input_size = chunks as u64 * chunk_bytes;
     assert_eq!(samples.len() as u64, input_size);

@@ -41,4 +41,4 @@
 
 pub mod stft;
 
-pub use stft::{Stft, StftF32, StftI8, StftInput};
+pub use stft::Stft;

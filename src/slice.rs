@@ -11,7 +11,6 @@ use std::ops::Deref;
 use num_complex::Complex;
 
 use crate::error::{Error, Result};
-
 /// An element type that can be stored in a [`TypedBufferSlice`].
 pub trait TypedElement {
     /// Bytes per element.
@@ -36,9 +35,8 @@ impl<T> TypedElement for Complex<T> {
 /// slice's shape is therefore sufficient to guarantee a compatible buffer
 /// length.
 ///
-/// A raw slice converts into a one-dimensional `[elements, 1, 1]` view via
-/// [`From`]. Use [`new`](Self::new) to attach an explicit shape, which is
-/// checked against the slice's byte length:
+/// Construction is always explicit: pass the shape with [`new`](Self::new),
+/// which checks it against the slice's byte length.
 ///
 /// ```
 /// use num_complex::Complex;
@@ -87,21 +85,6 @@ impl<'a, T: TypedElement> TypedBufferSlice<'a, T> {
         })
     }
 
-    /// Wrap a raw slice as a one-dimensional `[elements, 1, 1]` view.
-    ///
-    /// The element count is rounded down to a whole number of elements.
-    /// Processors reject slices whose shape is not the one they expect.
-    pub fn from_slice(slice: wgpu::BufferSlice<'a>) -> Self {
-        let len = slice.size() / T::BYTE_SIZE;
-        Self {
-            slice,
-            shape: [len, 1, 1],
-            len,
-            byte_len: len * T::BYTE_SIZE,
-            _element: PhantomData,
-        }
-    }
-
     /// The three-dimensional shape.
     pub fn shape(&self) -> [u64; 3] {
         self.shape
@@ -137,12 +120,6 @@ fn checked_product(shape: [u64; 3]) -> Result<u64> {
         .ok_or(Error::AddressOverflow {
             what: "buffer shape",
         })
-}
-
-impl<'a, T: TypedElement> From<wgpu::BufferSlice<'a>> for TypedBufferSlice<'a, T> {
-    fn from(slice: wgpu::BufferSlice<'a>) -> Self {
-        Self::from_slice(slice)
-    }
 }
 
 impl<'a, T: TypedElement> From<TypedBufferSlice<'a, T>> for wgpu::BufferSlice<'a> {

@@ -55,8 +55,8 @@ Processor conventions:
 
 ### Complex STFT — `Stft<Complex<T>>`
 
-`Stft<Complex<i8>>` (alias `StftI8`) and `Stft<Complex<f32>>` (alias
-`StftF32`) take a power-of-two chunk size. Complex `i8` input is normalized by
+`Stft<i8>` and `Stft<f32>` take a power-of-two chunk size and operate on
+`Complex<i8>` / `Complex<f32>` input. Complex `i8` input is normalized by
 `1/128`; complex `f32` passes through. Output is always `Complex<f32>`.
 
 Input is shaped `[chunks, chunk_size, 1]`; output is shaped
@@ -92,10 +92,10 @@ Buffer contract for `n` input chunks (all slices need `STORAGE` usage):
 ## Example
 
 ```rust,no_run
-use wgpu_sdr::{StftF32, TypedBufferSlice};
+use wgpu_sdr::{Stft, TypedBufferSlice};
 
 fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
-    let stft = StftF32::new(device, 1024)?;
+    let stft = Stft::<f32>::new(device, 1024)?;
     let chunks = input.size() / stft.chunk_bytes();
 
     let output = device.create_buffer(&wgpu::BufferDescriptor {

@@ -48,11 +48,11 @@
 //! # Example
 //!
 //! ```no_run
-//! use wgpu_sdr::{StftF32, TypedBufferSlice};
+//! use wgpu_sdr::{Stft, TypedBufferSlice};
 //!
 //! # async fn example(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu_sdr::Result<()> {
 //! // A 1024-point complex STFT over f32 samples.
-//! let stft = StftF32::new(device, 1024)?;
+//! let stft = Stft::<f32>::new(device, 1024)?;
 //!
 //! // Caller-owned buffers; only `encode` ties them to an operation.
 //! let input = device.create_buffer(&wgpu::BufferDescriptor {
@@ -104,5 +104,5 @@ pub mod slice;
 
 pub use error::{Error, Result};
 pub use num_complex::Complex;
-pub use processors::{Stft, StftF32, StftI8, StftInput};
+pub use processors::Stft;
 pub use slice::{TypedBufferSlice, TypedElement};
