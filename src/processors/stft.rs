@@ -57,8 +57,11 @@ use crate::template::TemplateError;
 /// Size of one stage-parameter block in the uniform buffer.
 const PARAMS_SIZE: u64 = 16;
 
+/// Bytes per `f32` scalar.
+const F32_BYTES: u64 = 4;
+
 /// Bytes per complex `f32` sample.
-const COMPLEX_F32_BYTES: u64 = 8;
+const COMPLEX_F32_BYTES: u64 = 2 * F32_BYTES;
 
 /// Marker for processors whose input is complex `f32`.
 ///
@@ -520,7 +523,7 @@ impl<S: StftInput> Stft<S> {
         check_slice(
             "output",
             &output,
-            COMPLEX_F32_BYTES / 2,
+            F32_BYTES,
             required_output,
             self.max_binding_size,
         )?;
@@ -528,15 +531,19 @@ impl<S: StftInput> Stft<S> {
             check_slice(
                 "scratch",
                 &scratch,
-                4,
+                F32_BYTES,
                 required_scratch,
                 self.max_binding_size,
             )?;
         }
-        check_address("input", input.offset(), input_size)?;
-        check_address("output", output.offset(), required_output)?;
+        check_address("input buffer byte range", input.offset(), input_size)?;
+        check_address("output buffer byte range", output.offset(), required_output)?;
         if use_scratch {
-            check_address("scratch", scratch.offset(), required_scratch)?;
+            check_address(
+                "scratch buffer byte range",
+                scratch.offset(),
+                required_scratch,
+            )?;
         }
 
         let params_buffer = self.build_params(&input, &output, &scratch, chunks)?;
@@ -832,9 +839,9 @@ fn check_slice(
     Ok(())
 }
 
-fn check_address(name: &'static str, offset: u64, size: u64) -> Result<()> {
+fn check_address(what: &'static str, offset: u64, size: u64) -> Result<()> {
     if offset.saturating_add(size) > u64::from(u32::MAX) {
-        return Err(Error::AddressOverflow { what: name });
+        return Err(Error::AddressOverflow { what });
     }
     Ok(())
 }
