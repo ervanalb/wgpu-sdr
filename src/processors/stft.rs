@@ -57,6 +57,7 @@ use crate::kernels::{
     IoFusion, PLAIN_LOAD, PLAIN_LOAD_FN, PLAIN_STORE, PLAIN_STORE_FN, SRC_TYPE_F32, SRC_TYPE_I8,
     StageOptions, StateUpdateOptions, render_stage, render_state_update,
 };
+use crate::slice::{ComplexSample, ComplexSlice};
 
 /// Bytes per `f32` scalar.
 const F32_BYTES: u64 = 4;
@@ -67,18 +68,28 @@ const COMPLEX_F32_BYTES: u64 = 2 * F32_BYTES;
 /// Default compute workgroup size.
 const WORKGROUP_SIZE: u32 = 64;
 
-/// Marker for processors whose input is complex `f32`.
+/// Marker for complex `f32` samples.
 ///
-/// Used as the type parameter of [`Stft`].
+/// Used as the type parameter of [`Stft`] and as the element type of
+/// [`ComplexSlice`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct ComplexF32;
 
-/// Marker for processors whose input is complex `i8`.
+/// Marker for complex `i8` samples.
 ///
 /// The samples are interleaved signed bytes (`re`, `im`) normalized to
-/// `[-1, 1)` by dividing by 128. Used as the type parameter of [`Stft`].
+/// `[-1, 1)` by dividing by 128. Used as the type parameter of [`Stft`] and as
+/// the element type of [`ComplexSlice`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct ComplexI8;
+
+impl ComplexSample for ComplexF32 {
+    const BYTE_SIZE: u64 = COMPLEX_F32_BYTES;
+}
+
+impl ComplexSample for ComplexI8 {
+    const BYTE_SIZE: u64 = 2;
+}
 
 mod sealed {
     pub trait Sealed {}
@@ -88,9 +99,7 @@ mod sealed {
 ///
 /// This trait is sealed: the processor is defined for complex `i8`
 /// ([`ComplexI8`]) and complex `f32` ([`ComplexF32`]) only.
-pub trait StftInput: sealed::Sealed {
-    /// Bytes per complex sample in the input buffer.
-    const SAMPLE_BYTES: u64;
+pub trait StftInput: sealed::Sealed + ComplexSample {
     /// WGSL type of the shader's read-only input binding.
     const SRC_WGSL_TYPE: &'static str;
     /// WGSL function that reads one complex sample relative to the start of
@@ -106,7 +115,6 @@ pub trait StftInput: sealed::Sealed {
 impl sealed::Sealed for ComplexF32 {}
 
 impl StftInput for ComplexF32 {
-    const SAMPLE_BYTES: u64 = COMPLEX_F32_BYTES;
     const SRC_WGSL_TYPE: &'static str = SRC_TYPE_F32;
 
     const READER_WGSL: &'static str = r#"
@@ -122,7 +130,6 @@ fn read_input_sample(sample: u32) -> vec2<f32> {
 impl sealed::Sealed for ComplexI8 {}
 
 impl StftInput for ComplexI8 {
-    const SAMPLE_BYTES: u64 = 2;
     const SRC_WGSL_TYPE: &'static str = SRC_TYPE_I8;
 
     const READER_WGSL: &'static str = r#"
@@ -204,7 +211,13 @@ fn store_shifted(frame: u32, index: u32, value: vec2<f32>) {
 /// });
 ///
 /// let mut encoder = device.create_command_encoder(&Default::default());
-/// stft.encode(device, input.slice(..), output.slice(..), scratch.slice(..), &mut encoder)?;
+/// stft.encode(
+///     device,
+///     input.slice(..).into(),
+///     output.slice(..).into(),
+///     scratch.slice(..),
+///     &mut encoder,
+/// )?;
 /// queue.submit([encoder.finish()]);
 /// # Ok(())
 /// # }
@@ -357,7 +370,7 @@ impl<S: StftInput> Stft<S> {
 
     /// Bytes consumed by one input chunk.
     pub fn chunk_bytes(&self) -> u64 {
-        u64::from(self.chunk_size) * S::SAMPLE_BYTES
+        u64::from(self.chunk_size) * S::BYTE_SIZE
     }
 
     /// Bytes produced by `input_chunks` chunks of input.
@@ -392,11 +405,12 @@ impl<S: StftInput> Stft<S> {
 
     /// Record the STFT into `encoder`.
     ///
-    /// `input` is read-only and must contain a whole number of chunks.
-    /// `output` receives `2 * chunks` frames of complex `f32` (see the
-    /// [module documentation](self) for the layout). `scratch` must be at
-    /// least [`Self::scratch_size`] bytes when the plan has more than one
-    /// stage. All three slices must describe buffers created with
+    /// `input` is a typed slice of complex samples in the processor's input
+    /// format and must contain a whole number of chunks. `output` is a typed
+    /// slice of complex `f32` samples and receives `2 * chunks` frames (see
+    /// the [module documentation](self) for the layout). `scratch` is a raw
+    /// slice and must be at least [`Self::scratch_size`] bytes when the plan
+    /// has more than one stage. All underlying buffers must be created with
     /// [`wgpu::BufferUsages::STORAGE`].
     ///
     /// The slices must not alias one another; the transform is not in-place.
@@ -416,22 +430,24 @@ impl<S: StftInput> Stft<S> {
     pub fn encode(
         &self,
         device: &wgpu::Device,
-        input: wgpu::BufferSlice<'_>,
-        output: wgpu::BufferSlice<'_>,
+        input: ComplexSlice<'_, S>,
+        output: ComplexSlice<'_, ComplexF32>,
         scratch: wgpu::BufferSlice<'_>,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()> {
-        let chunk_bytes = self.chunk_bytes();
+        let sample_bytes = S::BYTE_SIZE;
+        let chunk_samples = u64::from(self.chunk_size);
         let input_size = input.size();
-        if input_size % chunk_bytes != 0 {
+        let samples = input.len();
+        if input_size != samples * sample_bytes || !samples.is_multiple_of(chunk_samples) {
             return Err(Error::InputSizeNotMultiple {
                 size: input_size,
-                sample_bytes: S::SAMPLE_BYTES,
-                chunk_bytes,
+                sample_bytes,
+                chunk_bytes: self.chunk_bytes(),
             });
         }
 
-        let chunks = input_size / chunk_bytes;
+        let chunks = samples / chunk_samples;
         if chunks == 0 {
             return Ok(());
         }
@@ -446,14 +462,34 @@ impl<S: StftInput> Stft<S> {
             });
         }
 
-        let required_output = self.output_size(chunks);
+        let required_output_samples =
+            frames
+                .checked_mul(chunk_samples)
+                .ok_or(Error::AddressOverflow {
+                    what: "output sample count",
+                })?;
+        let required_output = required_output_samples * COMPLEX_F32_BYTES;
         let use_scratch = self.stages.len() > 1;
         let required_scratch = self.scratch_size(chunks);
 
-        self.check_slice("input", &input, input_size)?;
-        self.check_slice("output", &output, required_output)?;
+        self.check_bindable("input", &input, input_size)?;
+        self.check_bindable("output", &output, required_output)?;
         if use_scratch {
-            self.check_slice("scratch", &scratch, required_scratch)?;
+            self.check_bindable("scratch", &scratch, required_scratch)?;
+        }
+        if output.len() < required_output_samples {
+            return Err(Error::BufferSliceTooSmall {
+                name: "output",
+                required: required_output,
+                actual: output.size(),
+            });
+        }
+        if use_scratch && scratch.size() < required_scratch {
+            return Err(Error::BufferSliceTooSmall {
+                name: "scratch",
+                required: required_scratch,
+                actual: scratch.size(),
+            });
         }
 
         // Shader indices are relative to the bound slice, so the only 32-bit
@@ -572,24 +608,17 @@ impl<S: StftInput> Stft<S> {
         })
     }
 
-    fn check_slice(
+    fn check_bindable(
         &self,
         name: &'static str,
         slice: &wgpu::BufferSlice<'_>,
-        required: u64,
+        bound_size: u64,
     ) -> Result<()> {
         if slice.offset() % self.buffer_alignment != 0 {
             return Err(Error::MisalignedBufferSlice {
                 name,
                 offset: slice.offset(),
                 alignment: self.buffer_alignment,
-            });
-        }
-        if slice.size() < required {
-            return Err(Error::BufferSliceTooSmall {
-                name,
-                required,
-                actual: slice.size(),
             });
         }
         let usage = slice.buffer().usage();
@@ -600,10 +629,10 @@ impl<S: StftInput> Stft<S> {
                 actual: usage,
             });
         }
-        if required > self.max_binding_size {
+        if bound_size > self.max_binding_size {
             return Err(Error::BufferTooLarge {
                 name,
-                size: required,
+                size: bound_size,
                 maximum: self.max_binding_size,
             });
         }

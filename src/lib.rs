@@ -77,8 +77,8 @@
 //! let mut encoder = device.create_command_encoder(&Default::default());
 //! stft.encode(
 //!     device,
-//!     input.slice(..),
-//!     output.slice(..),
+//!     input.slice(..).into(),
+//!     output.slice(..).into(),
 //!     scratch.slice(..),
 //!     &mut encoder,
 //! )?;
@@ -100,6 +100,8 @@ pub mod error;
 pub mod fft;
 pub mod kernels;
 pub mod processors;
+pub mod slice;
 
 pub use error::{Error, Result};
 pub use processors::{ComplexF32, ComplexI8, Stft, StftF32, StftI8, StftInput};
+pub use slice::{ComplexSample, ComplexSlice};

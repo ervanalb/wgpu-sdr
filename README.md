@@ -34,6 +34,8 @@ Its constructor takes the configuration plus the `&Device` (and `&Queue` only
 when uploading initial data requires it).
 `encode(device, input, output, scratch, &mut CommandEncoder)` validates the
 caller's buffer slices and records every dispatch; nothing is submitted.
+Input and output are passed as `ComplexSlice` values, which record the sample
+format and sample count; scratch is a raw `wgpu::BufferSlice`.
 
 Processor conventions:
 
@@ -107,8 +109,8 @@ fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_
     let mut encoder = device.create_command_encoder(&Default::default());
     stft.encode(
         device,
-        input.slice(..),
-        output.slice(..),
+        input.slice(..).into(),
+        output.slice(..).into(),
         scratch.slice(..),
         &mut encoder,
     )?;

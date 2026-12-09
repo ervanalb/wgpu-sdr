@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use wgpu_sdr::{ComplexF32, ComplexI8, Error, Stft};
+use wgpu_sdr::{ComplexF32, ComplexI8, ComplexSlice, Error, Stft};
 
 fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
     let gpu = gpu();
@@ -124,8 +124,8 @@ fn state_continuation<S: wgpu_sdr::StftInput>(
     });
     stft.encode(
         device,
-        input.slice(0..split as u64 * chunk_bytes),
-        output1.slice(..),
+        input.slice(0..split as u64 * chunk_bytes).into(),
+        output1.slice(..).into(),
         scratch.slice(..),
         &mut encoder,
     )
@@ -137,8 +137,8 @@ fn state_continuation<S: wgpu_sdr::StftInput>(
     });
     stft.encode(
         device,
-        input.slice(split as u64 * chunk_bytes..),
-        output2.slice(..),
+        input.slice(split as u64 * chunk_bytes..).into(),
+        output2.slice(..).into(),
         scratch.slice(..),
         &mut encoder,
     )
@@ -194,8 +194,10 @@ fn stft_accepts_nonzero_but_aligned_slice_offsets() {
     });
     stft.encode(
         &device,
-        input.slice(input_offset..input_offset + input_size),
-        output.slice(output_offset..output_offset + output_size),
+        input.slice(input_offset..input_offset + input_size).into(),
+        output
+            .slice(output_offset..output_offset + output_size)
+            .into(),
         scratch.slice(scratch_offset..scratch_offset + scratch_size),
         &mut encoder,
     )
@@ -246,8 +248,8 @@ fn stft_reset_state_starts_a_new_stream() {
         }
         stft.encode(
             &device,
-            input.slice(..),
-            output.slice(..),
+            input.slice(..).into(),
+            output.slice(..).into(),
             scratch.slice(..),
             &mut encoder,
         )
@@ -288,8 +290,8 @@ fn stft_does_not_mutate_the_input() {
     });
     stft.encode(
         &device,
-        input.slice(..),
-        output.slice(..),
+        input.slice(..).into(),
+        output.slice(..).into(),
         scratch.slice(..),
         &mut encoder,
     )
@@ -317,8 +319,8 @@ fn stft_validates_slices() {
     let output = storage_buffer(&device, output_size, "output");
     let scratch = storage_buffer(&device, scratch_size, "scratch");
 
-    let encode = |input: wgpu::BufferSlice<'_>,
-                  output: wgpu::BufferSlice<'_>,
+    let encode = |input: ComplexSlice<'_, ComplexF32>,
+                  output: ComplexSlice<'_, ComplexF32>,
                   scratch: wgpu::BufferSlice<'_>| {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("validation"),
@@ -327,8 +329,8 @@ fn stft_validates_slices() {
     };
 
     let err = encode(
-        input.slice(0..chunk_bytes - 4),
-        output.slice(..),
+        input.slice(0..chunk_bytes - 4).into(),
+        output.slice(..).into(),
         scratch.slice(..),
     )
     .unwrap_err();
@@ -338,8 +340,8 @@ fn stft_validates_slices() {
     );
 
     let err = encode(
-        input.slice(..),
-        output.slice(0..output_size - 4),
+        input.slice(..).into(),
+        output.slice(0..output_size - 4).into(),
         scratch.slice(..),
     )
     .unwrap_err();
@@ -349,8 +351,8 @@ fn stft_validates_slices() {
     );
 
     let err = encode(
-        input.slice(..),
-        output.slice(..),
+        input.slice(..).into(),
+        output.slice(..).into(),
         scratch.slice(0..scratch_size - 4),
     )
     .unwrap_err();
@@ -365,7 +367,12 @@ fn stft_validates_slices() {
         "unexpected error: {err}"
     );
 
-    let err = encode(input.slice(..), output.slice(2..), scratch.slice(..)).unwrap_err();
+    let err = encode(
+        input.slice(..).into(),
+        output.slice(2..).into(),
+        scratch.slice(..),
+    )
+    .unwrap_err();
     assert!(
         matches!(err, Error::MisalignedBufferSlice { name: "output", .. }),
         "unexpected error: {err}"
@@ -377,7 +384,12 @@ fn stft_validates_slices() {
         usage: wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let err = encode(unstorable.slice(..), output.slice(..), scratch.slice(..)).unwrap_err();
+    let err = encode(
+        unstorable.slice(..).into(),
+        output.slice(..).into(),
+        scratch.slice(..),
+    )
+    .unwrap_err();
     assert!(
         matches!(err, Error::MissingBufferUsage { name: "input", .. }),
         "unexpected error: {err}"
@@ -407,8 +419,8 @@ fn stft_rejects_too_many_frames() {
     let err = stft
         .encode(
             &device,
-            input.slice(..),
-            output.slice(..),
+            input.slice(..).into(),
+            output.slice(..).into(),
             scratch.slice(..),
             &mut encoder,
         )

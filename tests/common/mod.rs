@@ -203,8 +203,8 @@ pub fn check_stft<S: StftInput>(
     });
     stft.encode(
         device,
-        input.slice(..),
-        output.slice(..),
+        input.slice(..).into(),
+        output.slice(..).into(),
         scratch.slice(..),
         &mut encoder,
     )
