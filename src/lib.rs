@@ -11,12 +11,14 @@
 //!
 //! ## 1. Templated compute kernels
 //!
-//! [`kernels`] contains the WGSL source of individual GPU kernels together
-//! with [`template::ShaderTemplate`], a small string-templating layer. A
-//! kernel template exposes parameters such as the workgroup size and the
-//! transform length, and accepts WGSL fragments that are fused into the
-//! generated shader (for example a custom input reader that applies a window,
-//! or a custom output writer that applies a frequency shift and scale).
+//! [`kernels`] contains the WGSL source of individual GPU kernels. Each
+//! kernel is assembled with Rust's [`format!`] from named parameters and
+//! optional fused WGSL fragments. A kernel exposes parameters such as the
+//! workgroup size and the transform length, and accepts fragments that are
+//! spliced into the generated shader (for example a custom input reader that
+//! applies a window, or a custom output writer that applies a frequency shift
+//! and scale). Using `format!` keeps the placeholders compile-time checked
+//! and adds no dependencies; WGSL braces are doubled in the template literals.
 //!
 //! This layer is public so that advanced users and future processors can
 //! derive new kernels, but most users will not touch it directly.
@@ -96,7 +98,6 @@ pub mod error;
 pub mod fft;
 pub mod kernels;
 pub mod processors;
-pub mod template;
 
 pub use error::{Error, Result};
 pub use processors::{ComplexF32, ComplexI8, Stft, StftF32, StftI8, StftInput, StftOptions};

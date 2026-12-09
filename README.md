@@ -12,13 +12,15 @@ this repository.
 ### 1. Templated compute kernels
 
 `wgpu_sdr::kernels` contains the WGSL for individual kernels. Every kernel is
-a source template with named slots, rendered through
-`wgpu_sdr::template::ShaderTemplate`:
+assembled with Rust's `format!` from named, compile-time-checked slots:
 
 - compile-time parameters such as the workgroup size and transform length,
 - fused helper definitions spliced in before the kernel (the STFT's first stage
   injects an overlap-assembly + Hann-window reader this way),
 - prologue and epilogue statements inside the kernel body.
+
+Using `format!` keeps the substitution dependency-free and checked by the
+compiler; WGSL braces in the template literals are doubled (`{{` / `}}`).
 
 The Stockham radix-4/2 FFT is an in-house implementation. A plan decomposes an
 `N`-point transform into radix-4 stages plus an optional final radix-2 stage,

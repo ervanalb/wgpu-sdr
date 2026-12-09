@@ -1,16 +1,20 @@
 //! Templated WGSL compute kernels.
 //!
 //! This is the lower of the crate's two abstraction layers. Each kernel is a
-//! WGSL source template with named slots, rendered through
-//! [`crate::template::ShaderTemplate`]. The slots let a caller:
+//! WGSL source template assembled with Rust's [`format!`]. The slots let a
+//! caller:
 //!
-//! - set compile-time parameters (`{{chunk_size}}`, `{{workgroup_size}}`),
-//! - inject helper definitions before the kernel (`{{definitions}}`), which
-//!   is how operations are *fused*: the STFT's first stage, for example,
-//!   replaces the plain buffer reader with a reader that assembles overlapping
-//!   frames from the input and the overlap state and applies a Hann window,
+//! - set compile-time parameters (`{chunk_size}`, `{workgroup_size}`),
+//! - inject helper definitions before the kernel (`{definitions}`), which is
+//!   how operations are *fused*: the STFT's first stage, for example, replaces
+//!   the plain buffer reader with a reader that assembles overlapping frames
+//!   from the input and the overlap state and applies a Hann window,
 //! - inject statements at the start and end of the kernel body
-//!   (`{{prologue}}` / `{{epilogue}}`).
+//!   (`{prologue}` / `{epilogue}`).
+//!
+//! WGSL braces in the template literals are doubled (`{{` / `}}`) because they
+//! are `format!` strings. Placeholders are compile-time checked by the Rust
+//! compiler.
 //!
 //! # Usage
 //!
@@ -18,14 +22,12 @@
 //! use wgpu_sdr::kernels::{FftStageKernel, IoFusion, StageOptions, R4_STAGE};
 //!
 //! let fusion = IoFusion::plain();
-//! let source = R4_STAGE
-//!     .render(&StageOptions {
-//!         chunk_size: 1024,
-//!         workgroup_size: 64,
-//!         src_type: "array<f32>",
-//!         fusion: &fusion,
-//!     })
-//!     .unwrap();
+//! let source = R4_STAGE.render(&StageOptions {
+//!     chunk_size: 1024,
+//!     workgroup_size: 64,
+//!     src_type: "array<f32>",
+//!     fusion: &fusion,
+//! });
 //! assert!(source.contains("@workgroup_size(64, 1, 1)"));
 //! ```
 //!
@@ -33,11 +35,10 @@
 //! need to fuse a new operation into the FFT or to derive a new stage.
 
 use crate::fft::Radix;
-use crate::template::{TemplateError, TemplateValues, render_named};
 
 /// Read-only storage binding holding the input of a first FFT stage.
 ///
-/// Before rendering, a kernel template's `{{src_type}}` is replaced with the
+/// A kernel template's `{src_type}` slot is replaced with the
 /// WGSL element type of this binding: `array<f32>` for complex `f32` input or
 /// `array<u32>` for packed complex `i8` input.
 pub const SRC_TYPE_F32: &str = "array<f32>";
@@ -141,21 +142,18 @@ pub struct StageOptions<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct FftStageKernel {
     name: &'static str,
-    body: &'static str,
     radix: Radix,
 }
 
 /// Radix-4 FFT stage kernel.
 pub const R4_STAGE: FftStageKernel = FftStageKernel {
     name: "fft_stage_r4",
-    body: R4_BODY,
     radix: Radix::Four,
 };
 
 /// Radix-2 FFT stage kernel, used as the final stage when `log2(N)` is odd.
 pub const R2_STAGE: FftStageKernel = FftStageKernel {
     name: "fft_stage_r2",
-    body: R2_BODY,
     radix: Radix::Two,
 };
 
@@ -184,23 +182,18 @@ impl FftStageKernel {
     /// | 5 | `storage read_write` | overlap state (may be unused) |
     ///
     /// `gid.y` is the frame index and `gid.x` selects a butterfly group.
-    pub fn render(&self, options: &StageOptions<'_>) -> Result<String, TemplateError> {
-        let mut source = String::new();
-        source.push_str(COMMON_HEADER);
-        source.push_str(self.body);
-
-        let mut values = TemplateValues::new();
-        values
-            .set("src_type", options.src_type)
-            .set("chunk_size", options.chunk_size.to_string())
-            .set("workgroup_size", options.workgroup_size.to_string())
-            .set("definitions", &options.fusion.definitions)
-            .set("load_fn", &options.fusion.load)
-            .set("store_fn", &options.fusion.store)
-            .set("prologue", &options.fusion.prologue)
-            .set("epilogue", &options.fusion.epilogue);
-
-        render_named(self.name, &source, &values)
+    pub fn render(&self, options: &StageOptions<'_>) -> String {
+        let mut source = header(
+            options.src_type,
+            options.chunk_size,
+            &options.fusion.definitions,
+        );
+        let body = match self.radix {
+            Radix::Four => r4_body(options),
+            Radix::Two => r2_body(options),
+        };
+        source.push_str(&body);
+        source
     }
 }
 
@@ -233,51 +226,51 @@ pub struct StateUpdateOptions<'a> {
 /// The source binding is the caller's input slice. The kernel derives the
 /// slice's length with `arrayLength`, locates the final `N / 2` samples, and
 /// writes them to binding 5.
-pub fn render_state_update(options: &StateUpdateOptions<'_>) -> Result<String, TemplateError> {
-    let mut source = String::new();
-    source.push_str(COMMON_HEADER);
-    source.push_str(STATE_BODY);
-
-    let mut values = TemplateValues::new();
-    values
-        .set("src_type", options.src_type)
-        .set("chunk_size", options.chunk_size.to_string())
-        .set("workgroup_size", options.workgroup_size.to_string())
-        .set("definitions", options.read_definition)
-        .set("read_fn", options.read_fn)
-        .set("total_samples_expression", options.total_samples_expression)
-        .set("prologue", options.prologue)
-        .set("epilogue", options.epilogue);
-
-    render_named("stft_state_update", &source, &values)
+pub fn render_state_update(options: &StateUpdateOptions<'_>) -> String {
+    let mut source = header(
+        options.src_type,
+        options.chunk_size,
+        options.read_definition,
+    );
+    source.push_str(&state_body(options));
+    source
 }
 
-const COMMON_HEADER: &str = r#"
+/// Module prologue shared by all stage and state kernels.
+///
+/// WGSL braces are doubled because this string is a [`format!`] template.
+fn header(src_type: &str, chunk_size: u32, definitions: &str) -> String {
+    format!(
+        r#"
 // Generated by wgpu-sdr.
 @group(0) @binding(0) var<uniform> params: vec4<u32>;
-@group(0) @binding(1) var<storage, read> src: {{src_type}};
+@group(0) @binding(1) var<storage, read> src: {src_type};
 @group(0) @binding(2) var<storage, read_write> dst: array<f32>;
 @group(0) @binding(3) var<storage, read> twiddles: array<f32>;
 @group(0) @binding(4) var<storage, read> window: array<f32>;
 @group(0) @binding(5) var<storage, read_write> state: array<vec2<f32>>;
 
-const N: u32 = {{chunk_size}}u;
+const N: u32 = {chunk_size}u;
 
-fn cmul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+fn cmul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {{
     return vec2<f32>(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}}
+
+{definitions}
+"#
+    )
 }
 
-{{definitions}}
-"#;
-
-const R4_BODY: &str = r#"
-@compute @workgroup_size({{workgroup_size}}, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    {{prologue}}
+fn r4_body(options: &StageOptions<'_>) -> String {
+    format!(
+        r#"
+@compute @workgroup_size({workgroup_size}, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    {prologue}
     let frame = gid.y;
     let tid = gid.x;
     let quarter_n = N >> 2u;
-    if (tid >= quarter_n) { return; }
+    if (tid >= quarter_n) {{ return; }}
 
     let p = params.z;
     let four_p = p << 2u;
@@ -289,10 +282,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i2 = i1 + quarter_n;
     let i3 = i2 + quarter_n;
 
-    var x0 = {{load_fn}}(frame, i0);
-    var x1 = {{load_fn}}(frame, i1);
-    var x2 = {{load_fn}}(frame, i2);
-    var x3 = {{load_fn}}(frame, i3);
+    var x0 = {load_fn}(frame, i0);
+    var x1 = {load_fn}(frame, i1);
+    var x2 = {load_fn}(frame, i2);
+    var x3 = {load_fn}(frame, i3);
 
     let stride = quarter_n / p;
     let tw = k * stride;
@@ -311,22 +304,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let y3 = vec2<f32>(d02.x - d13.y, d02.y + d13.x);
 
     let d_base = j * four_p + k;
-    {{store_fn}}(frame, d_base, y0);
-    {{store_fn}}(frame, d_base + p, y1);
-    {{store_fn}}(frame, d_base + 2u * p, y2);
-    {{store_fn}}(frame, d_base + 3u * p, y3);
-    {{epilogue}}
+    {store_fn}(frame, d_base, y0);
+    {store_fn}(frame, d_base + p, y1);
+    {store_fn}(frame, d_base + 2u * p, y2);
+    {store_fn}(frame, d_base + 3u * p, y3);
+    {epilogue}
+}}
+"#,
+        workgroup_size = options.workgroup_size,
+        prologue = options.fusion.prologue,
+        load_fn = options.fusion.load,
+        store_fn = options.fusion.store,
+        epilogue = options.fusion.epilogue,
+    )
 }
-"#;
 
-const R2_BODY: &str = r#"
-@compute @workgroup_size({{workgroup_size}}, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    {{prologue}}
+fn r2_body(options: &StageOptions<'_>) -> String {
+    format!(
+        r#"
+@compute @workgroup_size({workgroup_size}, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    {prologue}
     let frame = gid.y;
     let tid = gid.x;
     let half_n = N >> 1u;
-    if (tid >= half_n) { return; }
+    if (tid >= half_n) {{ return; }}
 
     let p = params.z;
     let k = tid % p;
@@ -335,34 +337,50 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i0 = j * p + k;
     let i1 = i0 + half_n;
 
-    var x0 = {{load_fn}}(frame, i0);
-    var x1 = {{load_fn}}(frame, i1);
+    var x0 = {load_fn}(frame, i0);
+    var x1 = {load_fn}(frame, i1);
 
     let stride = half_n / p;
     let tw = k * stride;
     x1 = cmul(vec2<f32>(twiddles[2u * tw], twiddles[2u * tw + 1u]), x1);
 
     let d_base = j * 2u * p + k;
-    {{store_fn}}(frame, d_base, x0 + x1);
-    {{store_fn}}(frame, d_base + p, x0 - x1);
-    {{epilogue}}
+    {store_fn}(frame, d_base, x0 + x1);
+    {store_fn}(frame, d_base + p, x0 - x1);
+    {epilogue}
+}}
+"#,
+        workgroup_size = options.workgroup_size,
+        prologue = options.fusion.prologue,
+        load_fn = options.fusion.load,
+        store_fn = options.fusion.store,
+        epilogue = options.fusion.epilogue,
+    )
 }
-"#;
 
-const STATE_BODY: &str = r#"
-@compute @workgroup_size({{workgroup_size}}, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    {{prologue}}
+fn state_body(options: &StateUpdateOptions<'_>) -> String {
+    format!(
+        r#"
+@compute @workgroup_size({workgroup_size}, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    {prologue}
     let half_n = N >> 1u;
-    let total_samples = {{total_samples_expression}};
-    if (total_samples < half_n) { return; }
+    let total_samples = {total_samples_expression};
+    if (total_samples < half_n) {{ return; }}
     let start = total_samples - half_n;
     let t = gid.x;
-    if (t >= half_n) { return; }
-    state[t] = {{read_fn}}(start + t);
-    {{epilogue}}
+    if (t >= half_n) {{ return; }}
+    state[t] = {read_fn}(start + t);
+    {epilogue}
+}}
+"#,
+        workgroup_size = options.workgroup_size,
+        prologue = options.prologue,
+        total_samples_expression = options.total_samples_expression,
+        read_fn = options.read_fn,
+        epilogue = options.epilogue,
+    )
 }
-"#;
 
 #[cfg(test)]
 mod tests {
@@ -397,8 +415,8 @@ mod tests {
                 src_type: SRC_TYPE_F32,
                 fusion: &fusion,
             };
-            validate(&R4_STAGE.render(&options).unwrap());
-            validate(&R2_STAGE.render(&options).unwrap());
+            validate(&R4_STAGE.render(&options));
+            validate(&R2_STAGE.render(&options));
         }
     }
 
@@ -461,8 +479,8 @@ fn load_frame(frame: u32, index: u32) -> vec2<f32> {
                     src_type,
                     fusion: &fusion,
                 };
-                validate(&R4_STAGE.render(&options).unwrap());
-                validate(&R2_STAGE.render(&options).unwrap());
+                validate(&R4_STAGE.render(&options));
+                validate(&R2_STAGE.render(&options));
             }
         }
     }
@@ -507,32 +525,8 @@ fn read_input_sample(sample: u32) -> vec2<f32> {
                 total_samples_expression,
                 prologue: "",
                 epilogue: "",
-            })
-            .unwrap();
+            });
             validate(&source);
         }
-    }
-
-    #[test]
-    fn missing_fragment_is_reported() {
-        let fusion = IoFusion {
-            definitions: String::new(),
-            load: String::new(),
-            store: String::new(),
-            prologue: String::new(),
-            epilogue: String::new(),
-        };
-        let options = StageOptions {
-            chunk_size: 64,
-            workgroup_size: 64,
-            src_type: SRC_TYPE_F32,
-            fusion: &fusion,
-        };
-        // An empty function name still renders (the template layer has no WGSL
-        // knowledge); the error shows up when the shader is compiled. The
-        // point of this test is that rendering itself succeeds and the
-        // placeholder machinery is driven entirely by options.
-        let source = R4_STAGE.render(&options).unwrap();
-        assert!(source.contains("var x0 = (frame, i0);"));
     }
 }

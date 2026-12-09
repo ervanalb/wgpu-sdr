@@ -57,7 +57,6 @@ use crate::kernels::{
     FftStageKernel, IoFusion, PLAIN_LOAD, PLAIN_LOAD_FN, PLAIN_STORE, PLAIN_STORE_FN, R2_STAGE,
     R4_STAGE, SRC_TYPE_F32, SRC_TYPE_I8, StageOptions, StateUpdateOptions, render_state_update,
 };
-use crate::template::TemplateError;
 
 /// Size of one stage-parameter block in the uniform buffer.
 const PARAMS_SIZE: u64 = 16;
@@ -366,7 +365,7 @@ impl<S: StftInput> Stft<S> {
                 index,
                 stage_count,
                 stage.radix,
-            )?;
+            );
             let pipeline = create_pipeline(
                 device,
                 &pipeline_layout,
@@ -384,7 +383,7 @@ impl<S: StftInput> Stft<S> {
             });
         }
 
-        let state_source = state_shader::<S>(chunk_size, options.workgroup_size)?;
+        let state_source = state_shader::<S>(chunk_size, options.workgroup_size);
         let state_pipeline = create_pipeline(
             device,
             &pipeline_layout,
@@ -721,7 +720,7 @@ fn stage_shader<S: StftInput>(
     index: usize,
     stage_count: usize,
     radix: Radix,
-) -> std::result::Result<String, TemplateError> {
+) -> String {
     let first = index == 0;
     let last = index + 1 == stage_count;
 
@@ -765,10 +764,7 @@ fn stage_shader<S: StftInput>(
 }
 
 /// Render the WGSL that persists the last half-chunk for the next call.
-fn state_shader<S: StftInput>(
-    chunk_size: u32,
-    workgroup_size: u32,
-) -> std::result::Result<String, TemplateError> {
+fn state_shader<S: StftInput>(chunk_size: u32, workgroup_size: u32) -> String {
     render_state_update(&StateUpdateOptions {
         chunk_size,
         workgroup_size,
@@ -906,13 +902,23 @@ mod tests {
             let count = plan.stages().len();
 
             for (index, stage) in plan.stages().iter().enumerate() {
-                validate(
-                    &stage_shader::<ComplexF32>(chunk, 64, index, count, stage.radix).unwrap(),
-                );
-                validate(&stage_shader::<ComplexI8>(chunk, 64, index, count, stage.radix).unwrap());
+                validate(&stage_shader::<ComplexF32>(
+                    chunk,
+                    64,
+                    index,
+                    count,
+                    stage.radix,
+                ));
+                validate(&stage_shader::<ComplexI8>(
+                    chunk,
+                    64,
+                    index,
+                    count,
+                    stage.radix,
+                ));
             }
-            validate(&state_shader::<ComplexF32>(chunk, 64).unwrap());
-            validate(&state_shader::<ComplexI8>(chunk, 64).unwrap());
+            validate(&state_shader::<ComplexF32>(chunk, 64));
+            validate(&state_shader::<ComplexI8>(chunk, 64));
         }
     }
 
@@ -922,15 +928,15 @@ mod tests {
         let count = FftPlan::new(chunk).unwrap().stages().len();
         assert!(count > 2, "test needs at least three stages");
 
-        let first = stage_shader::<ComplexF32>(chunk, 64, 0, count, Radix::Four).unwrap();
+        let first = stage_shader::<ComplexF32>(chunk, 64, 0, count, Radix::Four);
         assert!(first.contains("fn load_frame"));
         assert!(!first.contains("fn store_shifted"));
 
-        let middle = stage_shader::<ComplexF32>(chunk, 64, 1, count, Radix::Four).unwrap();
+        let middle = stage_shader::<ComplexF32>(chunk, 64, 1, count, Radix::Four);
         assert!(!middle.contains("fn load_frame"));
         assert!(!middle.contains("fn store_shifted"));
 
-        let last = stage_shader::<ComplexF32>(chunk, 64, count - 1, count, Radix::Four).unwrap();
+        let last = stage_shader::<ComplexF32>(chunk, 64, count - 1, count, Radix::Four);
         assert!(!last.contains("fn load_frame"));
         assert!(last.contains("fn store_shifted"));
     }

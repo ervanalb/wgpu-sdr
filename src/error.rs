@@ -2,8 +2,6 @@
 
 use std::fmt;
 
-use crate::template::TemplateError;
-
 /// Result alias used throughout the crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -107,9 +105,6 @@ pub enum Error {
         /// The usage the buffer actually has.
         actual: wgpu::BufferUsages,
     },
-
-    /// A shader template could not be rendered.
-    Template(TemplateError),
 }
 
 impl fmt::Display for Error {
@@ -189,22 +184,8 @@ impl fmt::Display for Error {
                 f,
                 "{name} buffer lacks a required usage: requires {required:?}, has {actual:?}"
             ),
-            Error::Template(err) => write!(f, "shader template error: {err}"),
         }
     }
 }
 
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Template(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<TemplateError> for Error {
-    fn from(value: TemplateError) -> Self {
-        Error::Template(value)
-    }
-}
+impl std::error::Error for Error {}
