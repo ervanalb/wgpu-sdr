@@ -26,10 +26,12 @@
 //!   by the processor; it is set up in the constructor and is not part of the
 //!   `encode` signature.
 //!
-//! Processors bind the *whole* underlying buffer of each slice and pass the
-//! slice's byte offset to the shader in a uniform block. This supports
-//! arbitrary (but element-aligned) slice offsets without requiring the
-//! 256-byte alignment that WebGPU demands of storage-buffer bindings.
+//! Processors bind the caller's slices directly. Slice byte offsets must
+//! therefore be aligned to the device's
+//! [`min_storage_buffer_offset_alignment`](wgpu::Limits::min_storage_buffer_offset_alignment)
+//! (256 bytes on baseline WebGPU), and the used region must fit within the
+//! device's maximum storage-buffer binding size. Shader indices are relative
+//! to the bound slice.
 
 pub mod stft;
 

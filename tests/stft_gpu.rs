@@ -56,9 +56,9 @@ fn stft_complex_i8_all_chunk_sizes() {
 #[test]
 fn stft_uses_and_preserves_overlap_state_across_calls() {
     let Some(gpu) = gpu() else { return };
-    let chunk = 16usize;
+    let chunk = 32usize;
     let chunks = 5usize;
-    let split = 2usize; // chunks in the first call
+    let split = 4usize; // chunks in the first call; keeps the second slice 256-byte aligned
 
     let f32_samples = f32_samples(chunks * chunk * 2);
     let f32_stream = stream_f32(&f32_samples);
@@ -151,9 +151,9 @@ fn stft_accepts_nonzero_but_aligned_slice_offsets() {
     let Some(gpu) = gpu() else { return };
     let chunk = 32usize;
     let chunks = 2usize;
-    let input_offset = 8u64; // deliberately not 256-byte aligned
-    let output_offset = 12u64;
-    let scratch_offset = 4u64;
+    let input_offset = 256u64;
+    let output_offset = 512u64;
+    let scratch_offset = 256u64;
 
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);

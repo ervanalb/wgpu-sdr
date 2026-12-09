@@ -61,8 +61,8 @@ pub enum Error {
         actual: u64,
     },
 
-    /// A buffer slice starts at an offset that the shader cannot address with
-    /// the required alignment.
+    /// A buffer slice starts at an offset that does not satisfy the
+    /// storage-buffer binding alignment required by WebGPU.
     MisalignedBufferSlice {
         /// Which slice ("input", "output", or "scratch").
         name: &'static str,
@@ -72,13 +72,12 @@ pub enum Error {
         alignment: u64,
     },
 
-    /// A bound buffer is larger than the device's maximum storage-buffer
-    /// binding size. Processors bind their inputs whole so that arbitrary
-    /// slice offsets can be addressed by the shader.
+    /// The region to be bound is larger than the device's maximum
+    /// storage-buffer binding size.
     BufferTooLarge {
-        /// Which buffer ("input", "output", or "scratch").
+        /// Which slice ("input", "output", or "scratch").
         name: &'static str,
-        /// Size of the whole buffer in bytes.
+        /// Size of the bound region in bytes.
         size: u64,
         /// Device limit in bytes.
         maximum: u64,
@@ -171,7 +170,7 @@ impl fmt::Display for Error {
                 maximum,
             } => write!(
                 f,
-                "{name} buffer is {size} bytes, larger than the device's \
+                "{name} region is {size} bytes, larger than the device's \
                  {maximum}-byte storage-buffer binding limit"
             ),
             Error::TooManyFrames { frames, maximum } => write!(

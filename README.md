@@ -40,9 +40,10 @@ Processor conventions:
   `encode` signature.
 - **Scratch size** is exposed as a function of the input size
   (`Stft::scratch_size`).
-- **Slice offsets are arbitrary** (modulo element alignment): processors bind
-  the whole underlying buffer and pass slice offsets to the shader in a
-  uniform block, avoiding WebGPU's 256-byte binding-offset alignment rule.
+- **Slices are bound directly.** Slice byte offsets must be aligned to the
+  device's `min_storage_buffer_offset_alignment` (256 bytes on baseline
+  WebGPU), and each used region must fit the maximum storage-buffer binding
+  size. Shader indices are relative to the bound slice.
 
 ## Included processors
 
@@ -114,17 +115,17 @@ fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_
 
 ## Validation and limits
 
-`encode` validates input divisibility, slice sizes, element alignment, buffer
-usages, and 32-bit address limits. It returns `wgpu_sdr::Error` rather than
-recording a broken dispatch.
+`encode` validates input divisibility, slice sizes, 256-byte slice alignment,
+buffer usages, and 32-bit indexing limits. It returns `wgpu_sdr::Error` rather
+than recording a broken dispatch.
 
 The frame index is carried in the dispatch's `y` dimension, so a single call
 may produce at most `device.limits().max_compute_workgroups_per_dimension`
 frames (65535 on baseline WebGPU). Split longer captures into multiple calls;
 the overlap state makes the split seamless.
 
-Because processors bind whole buffers, a buffer larger than the device's
-`max_storage_buffer_binding_size` is rejected even if the used slice is small.
+Each bound region must fit within the device's
+`max_storage_buffer_binding_size`.
 
 ## Testing
 
@@ -136,9 +137,10 @@ Unit tests pin the FFT plan against a direct DFT and validate every generated
 WGSL module with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga).
 
 Integration tests run the STFT end to end on any available wgpu adapter
-(native or software) and compare against an independent host reference. They
-skip automatically when no adapter is available. Headless Linux works with
-Mesa's llvmpipe through wgpu's GL backend.
+(native or software) and compare against an independent host reference that
+uses [rustfft](https://crates.io/crates/rustfft) for each frame. They skip
+automatically when no adapter is available. Headless Linux works with Mesa's
+llvmpipe through wgpu's GL backend.
 
 The crate itself compiles for `wasm32-unknown-unknown`:
 

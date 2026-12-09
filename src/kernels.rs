@@ -47,11 +47,12 @@ pub const SRC_TYPE_I8: &str = "array<u32>";
 /// Fragment defining `load_src`, which reads a complex sample from the
 /// read-only `src` binding.
 ///
-/// The uniform's `x` component is the byte offset of the caller's source slice
-/// inside the bound buffer. `src` must therefore be `array<f32>`.
+/// The binding must be the caller's source slice itself; slice offsets are
+/// resolved by the buffer binding, so `src` must be `array<f32>` and its
+/// indices are relative to the start of the slice.
 pub const PLAIN_LOAD: &str = r#"
 fn load_src(frame: u32, index: u32) -> vec2<f32> {
-    let base = (params.x >> 2u) + frame * N * 2u + index * 2u;
+    let base = frame * N * 2u + index * 2u;
     return vec2<f32>(src[base], src[base + 1u]);
 }
 "#;
@@ -59,11 +60,11 @@ fn load_src(frame: u32, index: u32) -> vec2<f32> {
 /// Fragment defining `store_dst`, which writes a complex sample to the
 /// `read_write` `dst` binding.
 ///
-/// The uniform's `y` component is the byte offset of the caller's destination
-/// slice inside the bound buffer.
+/// The binding must be the caller's destination slice itself; indices are
+/// relative to the start of the slice.
 pub const PLAIN_STORE: &str = r#"
 fn store_dst(frame: u32, index: u32, value: vec2<f32>) {
-    let base = (params.y >> 2u) + frame * N * 2u + index * 2u;
+    let base = frame * N * 2u + index * 2u;
     dst[base] = value.x;
     dst[base + 1u] = value.y;
 }
@@ -175,9 +176,9 @@ impl FftStageKernel {
     ///
     /// | binding | type | contents |
     /// |---------|------|----------|
-    /// | 0 | `uniform vec4<u32>` | `x` source byte offset, `y` destination byte offset, `z` stage `p` |
-    /// | 1 | `storage read` | source complex samples |
-    /// | 2 | `storage read_write` | destination complex samples |
+    /// | 0 | `uniform vec4<u32>` | `z` is the stage parameter `p`; other components are unused |
+    /// | 1 | `storage read` | source complex samples (the bound slice itself) |
+    /// | 2 | `storage read_write` | destination complex samples (the bound slice itself) |
     /// | 3 | `storage read` | twiddle factors (interleaved complex) |
     /// | 4 | `storage read` | window (interleaved real, may be unused) |
     /// | 5 | `storage read_write` | overlap state (may be unused) |
@@ -212,11 +213,14 @@ pub struct StateUpdateOptions<'a> {
     pub workgroup_size: u32,
     /// WGSL type of the read-only `src` binding.
     pub src_type: &'a str,
-    /// WGSL defining `read_fn`, which reads one complex sample relative to the
-    /// source byte offset in the uniform's `x` component.
+    /// WGSL defining `read_fn`, which reads one complex sample whose index is
+    /// relative to the start of the bound source slice.
     pub read_definition: &'a str,
     /// Name of the reader function defined by `read_definition`.
     pub read_fn: &'a str,
+    /// WGSL expression for the number of complex samples in the bound source
+    /// slice, for example `arrayLength(&src) / 2u` for interleaved `f32`.
+    pub total_samples_expression: &'a str,
     /// Statements inserted at the start of the kernel body.
     pub prologue: &'a str,
     /// Statements inserted at the end of the kernel body.
@@ -226,9 +230,9 @@ pub struct StateUpdateOptions<'a> {
 /// Render the kernel that copies the second half of the last input chunk into
 /// the persistent overlap-state buffer.
 ///
-/// The kernel treats the uniform's `x` as the byte offset of that second half
-/// inside the bound input buffer and writes `N / 2` complex `f32` samples to
-/// binding 5.
+/// The source binding is the caller's input slice. The kernel derives the
+/// slice's length with `arrayLength`, locates the final `N / 2` samples, and
+/// writes them to binding 5.
 pub fn render_state_update(options: &StateUpdateOptions<'_>) -> Result<String, TemplateError> {
     let mut source = String::new();
     source.push_str(COMMON_HEADER);
@@ -241,6 +245,7 @@ pub fn render_state_update(options: &StateUpdateOptions<'_>) -> Result<String, T
         .set("workgroup_size", options.workgroup_size.to_string())
         .set("definitions", options.read_definition)
         .set("read_fn", options.read_fn)
+        .set("total_samples_expression", options.total_samples_expression)
         .set("prologue", options.prologue)
         .set("epilogue", options.epilogue);
 
@@ -348,10 +353,13 @@ const STATE_BODY: &str = r#"
 @compute @workgroup_size({{workgroup_size}}, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     {{prologue}}
-    let t = gid.x;
     let half_n = N >> 1u;
+    let total_samples = {{total_samples_expression}};
+    if (total_samples < half_n) { return; }
+    let start = total_samples - half_n;
+    let t = gid.x;
     if (t >= half_n) { return; }
-    state[t] = {{read_fn}}(t);
+    state[t] = {{read_fn}}(start + t);
     {{epilogue}}
 }
 "#;
@@ -399,16 +407,15 @@ mod tests {
         let store_shifted = r#"
 fn store_shifted(frame: u32, index: u32, value: vec2<f32>) {
     let shifted = (index + (N >> 1u)) & (N - 1u);
-    let base = (params.y >> 2u) + frame * N * 2u + shifted * 2u;
+    let base = frame * N * 2u + shifted * 2u;
     dst[base] = value.x / f32(N);
     dst[base + 1u] = value.y / f32(N);
 }
 "#;
         let i8_reader = r#"
 fn read_input_byte(byte: u32) -> f32 {
-    let offset = params.x + byte;
-    let word = src[offset >> 2u];
-    let shift = (offset & 3u) * 8u;
+    let word = src[byte >> 2u];
+    let shift = (byte & 3u) * 8u;
     let raw = (word >> shift) & 0xffu;
     return f32(bitcast<i32>(raw << 24u) >> 24u) * (1.0 / 128.0);
 }
@@ -462,23 +469,23 @@ fn load_frame(frame: u32, index: u32) -> vec2<f32> {
 
     #[test]
     fn state_update_validates() {
-        for (src_type, read_definition) in [
+        for (src_type, read_definition, total_samples_expression) in [
             (
                 SRC_TYPE_F32,
                 r#"
 fn read_input_sample(sample: u32) -> vec2<f32> {
-    let base = (params.x >> 2u) + sample * 2u;
+    let base = sample * 2u;
     return vec2<f32>(src[base], src[base + 1u]);
 }
 "#,
+                "arrayLength(&src) / 2u",
             ),
             (
                 SRC_TYPE_I8,
                 r#"
 fn read_input_byte(byte: u32) -> f32 {
-    let offset = params.x + byte;
-    let word = src[offset >> 2u];
-    let shift = (offset & 3u) * 8u;
+    let word = src[byte >> 2u];
+    let shift = (byte & 3u) * 8u;
     let raw = (word >> shift) & 0xffu;
     return f32(bitcast<i32>(raw << 24u) >> 24u) * (1.0 / 128.0);
 }
@@ -488,6 +495,7 @@ fn read_input_sample(sample: u32) -> vec2<f32> {
     return vec2<f32>(read_input_byte(byte), read_input_byte(byte + 1u));
 }
 "#,
+                "arrayLength(&src) * 2u",
             ),
         ] {
             let source = render_state_update(&StateUpdateOptions {
@@ -496,6 +504,7 @@ fn read_input_sample(sample: u32) -> vec2<f32> {
                 src_type,
                 read_definition,
                 read_fn: "read_input_sample",
+                total_samples_expression,
                 prologue: "",
                 epilogue: "",
             })

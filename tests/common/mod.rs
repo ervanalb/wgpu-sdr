@@ -142,7 +142,13 @@ impl Gpu {
 ///
 /// `stream` is a complex interleaved `f64` stream. Returns interleaved complex
 /// `f64` output frames, already windowed, shifted, and scaled.
+///
+/// The per-frame transform is delegated to [rustfft], so the GPU pipeline is
+/// checked against an independent, widely used FFT implementation.
 pub fn reference_stft(stream: &[(f64, f64)], chunk: usize) -> Vec<(f64, f64)> {
+    use rustfft::FftPlanner;
+    use rustfft::num_complex::Complex;
+
     let half = chunk / 2;
     let chunks = stream.len() / chunk;
     let frames = chunks * 2;
@@ -150,10 +156,13 @@ pub fn reference_stft(stream: &[(f64, f64)], chunk: usize) -> Vec<(f64, f64)> {
         .map(|n| 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / chunk as f64).cos())
         .collect();
 
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(chunk);
+
     let mut out = vec![(0.0, 0.0); frames * chunk];
     for frame in 0..frames {
         let chunk_index = frame / 2;
-        let mut time = vec![(0.0, 0.0); chunk];
+        let mut time = vec![Complex::new(0.0, 0.0); chunk];
         for (i, sample) in time.iter_mut().enumerate() {
             let value = if frame % 2 == 1 {
                 stream[chunk_index * chunk + i]
@@ -166,20 +175,14 @@ pub fn reference_stft(stream: &[(f64, f64)], chunk: usize) -> Vec<(f64, f64)> {
             } else {
                 stream[chunk_index * chunk + i - half]
             };
-            *sample = (value.0 * window[i], value.1 * window[i]);
+            *sample = Complex::new(value.0 * window[i], value.1 * window[i]);
         }
 
-        for k in 0..chunk {
-            let mut re = 0.0;
-            let mut im = 0.0;
-            for (t, &(xr, xi)) in time.iter().enumerate() {
-                let angle = -std::f64::consts::TAU * k as f64 * t as f64 / chunk as f64;
-                let (sin, cos) = angle.sin_cos();
-                re += xr * cos - xi * sin;
-                im += xr * sin + xi * cos;
-            }
+        fft.process(&mut time);
+
+        for (k, value) in time.iter().enumerate() {
             let shifted = (k + half) % chunk;
-            out[frame * chunk + shifted] = (re / chunk as f64, im / chunk as f64);
+            out[frame * chunk + shifted] = (value.re / chunk as f64, value.im / chunk as f64);
         }
     }
     out
