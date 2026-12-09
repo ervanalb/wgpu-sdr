@@ -23,6 +23,10 @@
 //! next part of the stream continues the overlap rather than restarting from
 //! silence. Call [`Stft::reset_state`] to begin a new stream.
 //!
+//! A processor instance tracks exactly one stream. Interleaving calls for
+//! independent streams on one instance would mix their overlap state, so use
+//! one instance per stream.
+//!
 //! Every frame is multiplied by the periodic Hann window
 //! `w[n] = 0.5 - 0.5 cos(2 pi n / chunk_size)`, transformed with the in-house
 //! Stockham FFT (see [`crate::fft`]), shifted so that DC is in the center bin,
