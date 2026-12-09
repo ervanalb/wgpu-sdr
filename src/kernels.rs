@@ -33,7 +33,7 @@
 //! need to fuse a new operation into the FFT or to derive a new stage.
 
 use crate::fft::Radix;
-use crate::template::{render_named, TemplateError, TemplateValues};
+use crate::template::{TemplateError, TemplateValues, render_named};
 
 /// Read-only storage binding holding the input of a first FFT stage.
 ///
@@ -361,15 +361,22 @@ mod tests {
     use super::*;
 
     fn validate(source: &str) {
-        let module = naga::front::wgsl::parse_str(source)
-            .unwrap_or_else(|err| panic!("WGSL parse failed:\n{}\n--- source ---\n{source}", err.emit_to_string(source)));
+        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
+            panic!(
+                "WGSL parse failed:\n{}\n--- source ---\n{source}",
+                err.emit_to_string(source)
+            )
+        });
         let mut validator = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),
         );
-        validator
-            .validate(&module)
-            .unwrap_or_else(|err| panic!("WGSL validation failed:\n{}\n--- source ---\n{source}", err.emit_to_string(source)));
+        validator.validate(&module).unwrap_or_else(|err| {
+            panic!(
+                "WGSL validation failed:\n{}\n--- source ---\n{source}",
+                err.emit_to_string(source)
+            )
+        });
     }
 
     #[test]

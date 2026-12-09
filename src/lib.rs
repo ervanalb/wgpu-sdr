@@ -87,6 +87,7 @@
 //! equally valid on native and on the web, where the caller drives submission
 //! from the browser event loop.
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![warn(missing_debug_implementations)]
 #![warn(rust_2018_idioms)]
@@ -94,6 +95,8 @@
 pub mod error;
 pub mod fft;
 pub mod kernels;
+pub mod processors;
 pub mod template;
 
 pub use error::{Error, Result};
+pub use processors::{ComplexF32, ComplexI8, Stft, StftF32, StftI8, StftInput, StftOptions};

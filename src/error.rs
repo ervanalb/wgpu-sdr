@@ -28,6 +28,19 @@ pub enum Error {
         maximum: u32,
     },
 
+    /// The chunk size needs more workgroups than a single dispatch dimension
+    /// can address on this device.
+    ChunkTooLarge {
+        /// The rejected chunk size.
+        chunk_size: u32,
+        /// Workgroups needed by the widest stage.
+        workgroups: u32,
+        /// Configured workgroup size.
+        workgroup_size: u32,
+        /// Largest number of workgroups per dimension on this device.
+        maximum: u32,
+    },
+
     /// The input slice is not a whole number of chunks.
     InputSizeNotMultiple {
         /// Size of the input slice in bytes.
@@ -103,7 +116,10 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::InvalidChunkSize { chunk_size, minimum } => write!(
+            Error::InvalidChunkSize {
+                chunk_size,
+                minimum,
+            } => write!(
                 f,
                 "invalid chunk size {chunk_size}: expected a power of two >= {minimum}"
             ),
@@ -113,6 +129,16 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "invalid workgroup size {workgroup_size}: device maximum is {maximum}"
+            ),
+            Error::ChunkTooLarge {
+                chunk_size,
+                workgroups,
+                workgroup_size,
+                maximum,
+            } => write!(
+                f,
+                "chunk size {chunk_size} needs {workgroups} workgroups of size \
+                 {workgroup_size}, but this device supports at most {maximum} per dimension"
             ),
             Error::InputSizeNotMultiple {
                 size,

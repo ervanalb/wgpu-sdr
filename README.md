@@ -1,0 +1,147 @@
+# wgpu-sdr
+
+GPU-accelerated software-defined-radio signal processing built on
+[wgpu](https://wgpu.rs) and WGSL compute shaders. The same code targets native
+Vulkan/Metal/DX12/OpenGL and the browser through WebGPU.
+
+The crate has no DSP dependencies: the FFT planning and shader code live in
+this repository.
+
+## Two layers
+
+### 1. Templated compute kernels
+
+`wgpu_sdr::kernels` contains the WGSL for individual kernels. Every kernel is
+a source template with named slots, rendered through
+`wgpu_sdr::template::ShaderTemplate`:
+
+- compile-time parameters such as the workgroup size and transform length,
+- fused helper definitions spliced in before the kernel (the STFT's first stage
+  injects an overlap-assembly + Hann-window reader this way),
+- prologue and epilogue statements inside the kernel body.
+
+The Stockham radix-4/2 FFT is an in-house implementation. A plan decomposes an
+`N`-point transform into radix-4 stages plus an optional final radix-2 stage,
+with a precomputed twiddle table.
+
+### 2. Processors (primary API)
+
+A processor owns the GPU resources for one high-level operation: pipelines,
+bind-group layouts, windows, twiddle tables, persistent run-to-run state.
+Its constructor takes the configuration plus `&Device` and `&Queue`.
+`encode(input, output, scratch, &mut CommandEncoder)` validates the caller's
+buffer slices and records every dispatch; nothing is submitted.
+
+Processor conventions:
+
+- **Inputs are never mutated**, so one input can feed multiple processors.
+- **Scratch is dead after a run** and may be shared with other processors.
+- **Run-to-run state** lives in buffers owned by the processor, not in the
+  `encode` signature.
+- **Scratch size** is exposed as a function of the input size
+  (`Stft::scratch_size`).
+- **Slice offsets are arbitrary** (modulo element alignment): processors bind
+  the whole underlying buffer and pass slice offsets to the shader in a
+  uniform block, avoiding WebGPU's 256-byte binding-offset alignment rule.
+
+## Included processors
+
+### Complex STFT — `Stft<S>`
+
+`Stft<ComplexI8>` and `Stft<ComplexF32>` take a power-of-two chunk size.
+Complex `i8` input (interleaved `re, im` bytes) is normalized by `1/128`;
+complex `f32` passes through. Output is always complex `f32`.
+
+For `N` input chunks the processor emits exactly `2 * N` output frames,
+overlapping by 50% and prefixed with silence:
+
+```text
+input chunks:  A B | C D          (A, B, ... are half-chunks)
+output frames: 0 A | A B | B C | C D
+```
+
+Each frame is multiplied by a periodic Hann window, transformed with the
+forward FFT, shifted so DC is in the center bin, and scaled by `1 / chunk_size`.
+The second half of the last input chunk is kept in a persistent state buffer,
+so the next call continues the stream instead of restarting from silence.
+`Stft::reset_state` starts a new stream.
+
+The pipeline has no standalone window/shift/scale passes: the first FFT stage
+is fused with overlap assembly, conversion, and windowing; the last stage is
+fused with the DC shift and scale.
+
+Buffer contract for `n` input chunks (all slices need `STORAGE` usage):
+
+| buffer  | bytes |
+|---------|-------|
+| input   | `n * chunk_size * sample_bytes` (`2` for i8, `8` for f32) |
+| output  | `2 * n * chunk_size * 8` |
+| scratch | `Stft::scratch_size(n)` (zero for chunk sizes 2 and 4) |
+
+## Example
+
+```rust,no_run
+use wgpu_sdr::{ComplexF32, Stft};
+
+fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+    let stft = Stft::<ComplexF32>::new(device, queue, 1024)?;
+    let chunks = input.size() / stft.chunk_bytes();
+
+    let output = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("spectra"),
+        size: stft.output_size(chunks),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let scratch = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("scratch"),
+        size: stft.scratch_size(chunks),
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    stft.encode(
+        input.slice(..),
+        output.slice(..),
+        scratch.slice(..),
+        &mut encoder,
+    )?;
+    queue.submit([encoder.finish()]);
+    Ok(())
+}
+```
+
+## Validation and limits
+
+`encode` validates input divisibility, slice sizes, element alignment, buffer
+usages, and 32-bit address limits. It returns `wgpu_sdr::Error` rather than
+recording a broken dispatch.
+
+The frame index is carried in the dispatch's `y` dimension, so a single call
+may produce at most `device.limits().max_compute_workgroups_per_dimension`
+frames (65535 on baseline WebGPU). Split longer captures into multiple calls;
+the overlap state makes the split seamless.
+
+Because processors bind whole buffers, a buffer larger than the device's
+`max_storage_buffer_binding_size` is rejected even if the used slice is small.
+
+## Testing
+
+```console
+cargo test
+```
+
+Unit tests pin the FFT plan against a direct DFT and validate every generated
+WGSL module with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga).
+
+Integration tests run the STFT end to end on any available wgpu adapter
+(native or software) and compare against an independent host reference. They
+skip automatically when no adapter is available. Headless Linux works with
+Mesa's llvmpipe through wgpu's GL backend.
+
+The crate itself compiles for `wasm32-unknown-unknown`:
+
+```console
+cargo check --target wasm32-unknown-unknown
+```

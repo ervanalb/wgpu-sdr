@@ -276,10 +276,7 @@ impl std::error::Error for TemplateError {}
 mod tests {
     use super::*;
 
-    const TEMPLATE: ShaderTemplate = ShaderTemplate::new(
-        "test",
-        "a {{ x }} b {{y}} c",
-    );
+    const TEMPLATE: ShaderTemplate = ShaderTemplate::new("test", "a {{ x }} b {{y}} c");
 
     #[test]
     fn substitutes_and_trims() {

@@ -138,17 +138,19 @@ impl FftPlan {
 
     /// Whether the final stage is radix-2 because `log2(n)` is odd.
     pub fn ends_with_radix2(&self) -> bool {
-        self.stages.last().is_some_and(|stage| stage.radix == Radix::Two)
+        self.stages
+            .last()
+            .is_some_and(|stage| stage.radix == Radix::Two)
     }
 }
 
-/// A straightforward `O(n^2)` forward DFT used by tests and as a reference.
+/// A straightforward `O(n^2)` forward DFT used by tests as a reference.
 ///
 /// Input and output are interleaved complex `f32` pairs. This is intentionally
-/// slow: it exists so that GPU results can be checked against the definition
+/// slow: it exists so that FFT results can be checked against the definition
 /// of the transform.
-#[doc(hidden)]
-pub fn dft_reference(input: &[f32]) -> Vec<f32> {
+#[cfg(test)]
+fn dft_reference(input: &[f32]) -> Vec<f32> {
     let n = input.len() / 2;
     let mut out = vec![0.0f32; n * 2];
     for k in 0..n {
@@ -223,9 +225,7 @@ mod tests {
                         let y2 = (s02r - s13r, s02i - s13i);
                         let y3 = (d02r - d13i, d02i + d13r);
                         let d_base = j * 4 * p + k;
-                        for (offset, (re, im)) in
-                            [(0, y0), (p, y1), (2 * p, y2), (3 * p, y3)]
-                        {
+                        for (offset, (re, im)) in [(0, y0), (p, y1), (2 * p, y2), (3 * p, y3)] {
                             dst[2 * (d_base + offset)] = re;
                             dst[2 * (d_base + offset) + 1] = im;
                         }
