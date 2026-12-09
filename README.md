@@ -53,7 +53,7 @@ Processor conventions:
 
 ## Included processors
 
-### Complex STFT — `Stft<Complex<T>>`
+### Complex STFT — `Stft<T>`
 
 `Stft<i8>` and `Stft<f32>` take a power-of-two chunk size and operate on
 `Complex<i8>` / `Complex<f32>` input. Complex `i8` input is normalized by
@@ -81,13 +81,13 @@ The pipeline has no standalone window/shift/scale passes: the first FFT stage
 is fused with overlap assembly, conversion, and windowing; the last stage is
 fused with the DC shift and scale.
 
-Buffer contract for `n` input chunks (all slices need `STORAGE` usage):
+Buffer contract for `n` input chunks (all buffers need `STORAGE` usage):
 
-| buffer  | bytes |
-|---------|-------|
-| input   | `n * chunk_size * sample_bytes` (`2` for i8, `8` for f32) |
-| output  | `2 * n * chunk_size * 8` |
-| scratch | `Stft::scratch_size(n)` (zero for chunk sizes 2 and 4) |
+| buffer  | shape | bytes |
+|---------|-------|-------|
+| input   | `[n, chunk_size, 1]` | `n * chunk_size * sample_bytes` (`2` for i8, `8` for f32) |
+| output  | `[2 * n, chunk_size, 1]` | `2 * n * chunk_size * 8` |
+| scratch | raw | `Stft::scratch_size(n)` (zero for chunk sizes 2 and 4) |
 
 ## Example
 

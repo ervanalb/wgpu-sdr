@@ -11,6 +11,7 @@ use std::ops::Deref;
 use num_complex::Complex;
 
 use crate::error::{Error, Result};
+
 /// An element type that can be stored in a [`TypedBufferSlice`].
 pub trait TypedElement {
     /// Bytes per element.

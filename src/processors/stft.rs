@@ -152,6 +152,10 @@ fn store_shifted(frame: u32, index: u32, value: vec2<f32>) {
 
 /// A complex short-time Fourier transform processor.
 ///
+/// `T` is the input scalar type: `f32` or `i8`. Input buffers hold
+/// [`Complex<T>`] samples; output buffers always hold `Complex<f32>`. Use
+/// `Stft::<f32>::new` or `Stft::<i8>::new`.
+///
 /// See the [module documentation](self) for the transform's definition and
 /// the [processor conventions](crate::processors) for the shared API shape.
 ///
@@ -478,21 +482,22 @@ impl<T> Stft<T> {
         let state_bind_group =
             self.build_state_bind_group(device, &input, &output, input_bytes, required_output);
 
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("wgpu-sdr stft"),
-            timestamp_writes: None,
-        });
-        for (stage, bind_group) in self.stages.iter().zip(&bind_groups) {
-            pass.set_pipeline(&stage.pipeline);
-            pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(stage.workgroups, frames as u32, 1);
-        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wgpu-sdr stft"),
+                timestamp_writes: None,
+            });
+            for (stage, bind_group) in self.stages.iter().zip(&bind_groups) {
+                pass.set_pipeline(&stage.pipeline);
+                pass.set_bind_group(0, bind_group, &[]);
+                pass.dispatch_workgroups(stage.workgroups, frames as u32, 1);
+            }
 
-        // Save the second half of the last chunk for the next call.
-        pass.set_pipeline(&self.state_pipeline);
-        pass.set_bind_group(0, &state_bind_group, &[]);
-        pass.dispatch_workgroups(self.state_workgroups, 1, 1);
-        drop(pass);
+            // Save the second half of the last chunk for the next call.
+            pass.set_pipeline(&self.state_pipeline);
+            pass.set_bind_group(0, &state_bind_group, &[]);
+            pass.dispatch_workgroups(self.state_workgroups, 1, 1);
+        }
 
         Ok(())
     }
