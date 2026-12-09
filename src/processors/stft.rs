@@ -430,9 +430,8 @@ impl<S: StftInput> Stft<S> {
     /// Scratch bytes required to process `input_chunks` chunks of input.
     ///
     /// A single-stage plan (chunk sizes 2 and 4) needs no scratch and returns
-    /// zero. The returned buffer is used only as inter-stage storage and never
-    /// holds meaningful data after a run, so it may be shared with other
-    /// processors.
+    /// zero. Scratch is used only as inter-stage storage and never holds
+    /// meaningful data after a run, so it may be shared with other processors.
     pub fn scratch_size(&self, input_chunks: u64) -> u64 {
         if self.stages.len() <= 1 {
             0
