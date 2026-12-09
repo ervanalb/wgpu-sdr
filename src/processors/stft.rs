@@ -53,7 +53,7 @@ use num_complex::Complex;
 use crate::error::{Error, Result};
 use crate::slice::{TypedBufferSlice, TypedElement};
 
-use super::shared::{self, InputKind, COMPLEX_F32_BYTES, SHIFTED_STORE_DEFINITION, WORKGROUP_SIZE};
+use super::shared::{self, COMPLEX_F32_BYTES, InputKind, SHIFTED_STORE_DEFINITION, WORKGROUP_SIZE};
 
 /// A complex short-time Fourier transform processor.
 ///

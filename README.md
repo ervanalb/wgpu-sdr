@@ -89,6 +89,42 @@ Buffer contract for `n` input chunks (all buffers need `STORAGE` usage):
 | output  | `[2 * n, chunk_size, 1]` | `2 * n * chunk_size * 8` |
 | scratch | raw | `Stft::scratch_size(n)` (zero for chunk sizes 2 and 4) |
 
+### Reassigned spectrogram — `ReassignedSpectrogram<T>`
+
+Same framing, overlap, windowing, input normalization, and persistent overlap
+state as `Stft<T>`, but each frame is transformed three times:
+
+- the periodic Hann-windowed frame,
+- the frame weighted by the time ramp `(n - N/2) * w[n]`,
+- the frame weighted by the window derivative
+  `w'(n) = (pi/N) * sin(2 pi n / N)`.
+
+The three spectra are distilled into one `[f32; 3]` cell per output bin:
+
+| entry | meaning |
+|-------|---------|
+| 0 | power, `abs(X_w)^2 / N^2` (the squared magnitude of the STFT output) |
+| 1 | time adjustment in samples, relative to the frame's nominal time |
+| 2 | frequency adjustment in bins, relative to the bin's nominal frequency |
+
+Add the adjustments to the nominal coordinates to move each cell to the
+energy's actual time and frequency. Frame `f` is centered at input sample
+`f * chunk_size / 2`; shifted bin `m` (DC at `chunk_size / 2`) has nominal
+frequency `(m - chunk_size / 2) * 2 pi / chunk_size` radians per sample. Cells
+whose windowed component is zero get zero adjustments.
+
+The first two FFT chains write auxiliary spectra; the third fuses the combine
+pass into its final stage and writes the output cells. The caller's output
+buffer doubles as one side of the FFT ping-pong and is fully overwritten.
+Scratch is always non-zero and may be shared with other processors between
+calls:
+
+| buffer  | shape | bytes |
+|---------|-------|-------|
+| input   | `[n, chunk_size, 1]` | `n * chunk_size * sample_bytes` |
+| output  | `[2 * n, chunk_size, 1]` | `2 * n * chunk_size * 12` |
+| scratch | raw | `ReassignedSpectrogram::scratch_size(n)` |
+
 ## Example
 
 ```rust,no_run

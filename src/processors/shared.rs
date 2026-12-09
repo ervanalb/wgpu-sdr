@@ -260,10 +260,7 @@ pub(crate) fn create_pipeline(
 }
 
 /// Bind a caller slice's exact region, with an explicit length.
-pub(crate) fn bind_slice<'a>(
-    slice: &wgpu::BufferSlice<'a>,
-    size: u64,
-) -> wgpu::BufferBinding<'a> {
+pub(crate) fn bind_slice<'a>(slice: &wgpu::BufferSlice<'a>, size: u64) -> wgpu::BufferBinding<'a> {
     wgpu::BufferBinding {
         buffer: slice.buffer(),
         offset: slice.offset(),
@@ -318,6 +315,7 @@ pub(crate) struct StagePipeline {
 /// The first stage fuses overlap assembly, input conversion, and windowing
 /// into its loader; the last stage uses `store_definition` / `store_function`
 /// as its store, and intermediate stages use plain buffered I/O.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_shader(
     chunk_size: u32,
     workgroup_size: u32,
@@ -395,12 +393,7 @@ pub(crate) fn build_stage_pipeline(
         store_function,
     );
     StagePipeline {
-        pipeline: create_pipeline(
-            device,
-            layout,
-            &source,
-            &format!("{label} stage {index}"),
-        ),
+        pipeline: create_pipeline(device, layout, &source, &format!("{label} stage {index}")),
         workgroups: stage.groups(chunk_size).div_ceil(WORKGROUP_SIZE),
     }
 }

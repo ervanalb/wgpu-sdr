@@ -3,8 +3,14 @@
 //! Integration tests in this directory skip themselves when no wgpu adapter is
 //! available, so `cargo test` works on headless CI machines as well.
 
+// Each integration test binary compiles this module and uses a different
+// subset of the helpers.
+#![allow(dead_code)]
+
 use pollster::block_on;
-use wgpu_sdr::{Complex, Stft, TypedBufferSlice, TypedElement};
+use wgpu_sdr::{
+    Complex, ReassignedBin, ReassignedSpectrogram, Stft, TypedBufferSlice, TypedElement,
+};
 
 /// Try to create a device and queue. Returns `None` when no adapter is
 /// available, which makes tests skip rather than fail.
@@ -131,6 +137,189 @@ pub fn reference_stft(stream: &[(f64, f64)], chunk: usize) -> Vec<(f64, f64)> {
         }
     }
     out
+}
+
+/// Host-side reference reassigned spectrogram.
+///
+/// `stream` is a complex interleaved `f64` stream. Each cell is
+/// `[power, time adjustment (samples), frequency adjustment (bins)]`, with the
+/// same framing and bin layout as the GPU processor.
+pub fn reference_reassigned(stream: &[(f64, f64)], chunk: usize) -> Vec<[f64; 3]> {
+    use rustfft::FftPlanner;
+    use rustfft::num_complex::Complex;
+    use std::f64::consts::{PI, TAU};
+
+    let half = chunk / 2;
+    let chunks = stream.len() / chunk;
+    let frames = chunks * 2;
+    let n = chunk as f64;
+    let window: Vec<f64> = (0..chunk)
+        .map(|k| 0.5 - 0.5 * (TAU * k as f64 / n).cos())
+        .collect();
+    let ramped: Vec<f64> = (0..chunk)
+        .map(|k| (k as f64 - n / 2.0) * window[k])
+        .collect();
+    let derivative: Vec<f64> = (0..chunk)
+        .map(|k| (PI / n) * (TAU * k as f64 / n).sin())
+        .collect();
+
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(chunk);
+
+    let mut out = vec![[0.0f64; 3]; frames * chunk];
+    for frame in 0..frames {
+        let chunk_index = frame / 2;
+        let mut raw = vec![(0.0f64, 0.0f64); chunk];
+        for (i, value) in raw.iter_mut().enumerate() {
+            *value = if frame % 2 == 1 {
+                stream[chunk_index * chunk + i]
+            } else if i < half {
+                if chunk_index == 0 {
+                    (0.0, 0.0)
+                } else {
+                    stream[(chunk_index - 1) * chunk + half + i]
+                }
+            } else {
+                stream[chunk_index * chunk + i - half]
+            };
+        }
+
+        let transform = |weights: &[f64]| {
+            let mut time: Vec<Complex<f64>> = raw
+                .iter()
+                .zip(weights)
+                .map(|(&(re, im), &w)| Complex::new(re * w, im * w))
+                .collect();
+            fft.process(&mut time);
+            time
+        };
+        let windowed = transform(&window);
+        let time_ramped = transform(&ramped);
+        let derivative_windowed = transform(&derivative);
+
+        for k in 0..chunk {
+            let denom = windowed[k];
+            let cell = if denom.norm_sqr() == 0.0 {
+                [0.0, 0.0, 0.0]
+            } else {
+                let time_ratio = time_ramped[k] / denom;
+                let frequency_ratio = derivative_windowed[k] / denom;
+                [
+                    denom.norm_sqr() / (n * n),
+                    time_ratio.re,
+                    -(n / (2.0 * PI)) * frequency_ratio.im,
+                ]
+            };
+            let shifted = (k + half) % chunk;
+            out[frame * chunk + shifted] = cell;
+        }
+    }
+    out
+}
+
+/// Run a reassigned spectrogram end-to-end in one call and compare it against
+/// the host reference.
+pub fn check_reassigned<T>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    processor: &ReassignedSpectrogram<T>,
+    chunk: usize,
+    chunks: usize,
+    samples: &[u8],
+    stream: &[(f64, f64)],
+) where
+    Complex<T>: TypedElement,
+{
+    let chunk_bytes = processor.chunk_bytes();
+    let input_size = chunks as u64 * chunk_bytes;
+    assert_eq!(samples.len() as u64, input_size);
+
+    let input = storage_buffer(device, input_size, "input");
+    queue.write_buffer(&input, 0, samples);
+
+    let output = storage_buffer(
+        device,
+        processor.output_size(chunks as u64),
+        "reassigned output",
+    );
+    let scratch = storage_buffer(
+        device,
+        processor.scratch_size(chunks as u64),
+        "reassigned scratch",
+    );
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("reassigned"),
+    });
+    processor
+        .encode(
+            device,
+            TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1])
+                .expect("input shape"),
+            TypedBufferSlice::<ReassignedBin>::new(
+                output.slice(..),
+                [2 * chunks as u64, chunk as u64, 1],
+            )
+            .expect("output shape"),
+            scratch.slice(..),
+            &mut encoder,
+        )
+        .expect("encode");
+    submit(device, queue, encoder);
+
+    let actual: Vec<f32> = bytemuck::cast_slice(&read(device, queue, &output)).to_vec();
+    let reference = reference_reassigned(stream, chunk);
+    assert_reassigned_close(&actual, &reference, chunk, chunks);
+}
+
+pub fn assert_reassigned_close(
+    actual: &[f32],
+    reference: &[[f64; 3]],
+    chunk: usize,
+    chunks: usize,
+) {
+    assert_eq!(actual.len(), reference.len() * 3);
+    let frames = chunks * 2;
+    for frame in 0..frames {
+        let base = frame * chunk;
+        let max_power = (0..chunk)
+            .map(|bin| reference[base + bin][0])
+            .fold(0.0f64, f64::max);
+        for bin in 0..chunk {
+            let cell = base + bin;
+            let expected = reference[cell];
+            let power = actual[cell * 3] as f64;
+            let power_error = (power - expected[0]).abs();
+            assert!(
+                power_error <= 1e-5 + 1e-2 * expected[0].abs(),
+                "chunk {chunk}, frame {frame}, bin {bin}: power {power:e} vs {:e}, error {power_error:e}",
+                expected[0]
+            );
+
+            // Reassignment divides by the windowed component, so cells at
+            // (near) spectral nulls are numerically unstable and not useful to
+            // compare between f32 and f64.
+            if max_power > 0.0 && expected[0] > max_power * 1e-4 {
+                let time_adjustment = actual[cell * 3 + 1] as f64;
+                let time_error = (time_adjustment - expected[1]).abs();
+                assert!(
+                    time_error <= 1e-2 + 5e-3 * expected[1].abs(),
+                    "chunk {chunk}, frame {frame}, bin {bin}: time adjustment {time_adjustment:e} \
+                     vs {:e}, error {time_error:e}",
+                    expected[1]
+                );
+
+                let frequency_adjustment = actual[cell * 3 + 2] as f64;
+                let frequency_error = (frequency_adjustment - expected[2]).abs();
+                assert!(
+                    frequency_error <= 1e-2 + 5e-3 * expected[2].abs(),
+                    "chunk {chunk}, frame {frame}, bin {bin}: frequency adjustment \
+                     {frequency_adjustment:e} vs {:e}, error {frequency_error:e}",
+                    expected[2]
+                );
+            }
+        }
+    }
 }
 
 /// Convert complex interleaved `f32` samples to the reference stream.
