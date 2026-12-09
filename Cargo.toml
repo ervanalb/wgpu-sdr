@@ -1,0 +1,16 @@
+[package]
+name = "wgpu-sdr"
+version = "0.1.0"
+edition = "2024"
+description = "GPU-accelerated software-defined radio signal processing on wgpu"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/example/wgpu-sdr"
+keywords = ["sdr", "wgpu", "dsp", "fft", "gpu"]
+categories = ["science", "multimedia::audio"]
+
+[dependencies]
+bytemuck = "1.25.2"
+wgpu = "31.0.1"
+
+[dev-dependencies]
+naga = { version = "31.0.1", features = ["wgsl-in"] }

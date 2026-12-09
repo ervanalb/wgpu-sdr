@@ -1,0 +1,97 @@
+//! GPU-accelerated software-defined-radio signal processing with
+//! [wgpu](https://wgpu.rs) compute shaders.
+//!
+//! `wgpu-sdr` runs DSP on the GPU through WebGPU: the same code path works on
+//! native Vulkan/Metal/DX12/OpenGL and in the browser. It targets WGSL compute
+//! shaders exclusively and does not use any external DSP library.
+//!
+//! # Layers
+//!
+//! The crate is deliberately split into two layers.
+//!
+//! ## 1. Templated compute kernels
+//!
+//! [`kernels`] contains the WGSL source of individual GPU kernels together
+//! with [`template::ShaderTemplate`], a small string-templating layer. A
+//! kernel template exposes parameters such as the workgroup size and the
+//! transform length, and accepts WGSL fragments that are fused into the
+//! generated shader (for example a custom input reader that applies a window,
+//! or a custom output writer that applies a frequency shift and scale).
+//!
+//! This layer is public so that advanced users and future processors can
+//! derive new kernels, but most users will not touch it directly.
+//!
+//! ## 2. Processors
+//!
+//! A *processor* owns the GPU resources for a high-level operation: windows,
+//! twiddle tables, persistent state, bind-group layouts, and compute
+//! pipelines. The constructor builds everything that does not depend on a
+//! particular input; [`processors`] documents the conventions.
+//!
+//! Processors follow a uniform shape:
+//!
+//! - a constructor taking the operation's configuration plus `&Device` and
+//!   `&Queue`,
+//! - [`Stft::scratch_size`] (and similar helpers) to size a scratch buffer,
+//! - `encode(input, output, scratch, &mut CommandEncoder)`, which validates
+//!   the buffer slices and records every dispatch into the caller's encoder.
+//!
+//! `encode` never mutates the input, so the same input can feed several
+//! processors. Scratch memory is never assumed to be initialized and never
+//! holds meaningful data after a run, so unrelated processors may share it.
+//! Run-to-run state (such as the STFT overlap history) lives in a buffer owned
+//! by the processor and is not part of the `encode` signature.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use wgpu_sdr::{ComplexF32, Stft};
+//!
+//! # async fn example(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu_sdr::Result<()> {
+//! // A 1024-point complex STFT over f32 samples.
+//! let stft = Stft::<ComplexF32>::new(device, queue, 1024)?;
+//!
+//! // Caller-owned buffers; only `encode` ties them to an operation.
+//! let input = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("input"),
+//!     size: 1024 * 8 * 4, // four chunks of complex f32
+//!     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+//!     mapped_at_creation: false,
+//! });
+//! let output = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("output"),
+//!     size: 1024 * 8 * 8, // eight overlapping, windowed, shifted frames
+//!     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+//!     mapped_at_creation: false,
+//! });
+//! let scratch = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("scratch"),
+//!     size: stft.scratch_size(4),
+//!     usage: wgpu::BufferUsages::STORAGE,
+//!     mapped_at_creation: false,
+//! });
+//!
+//! let mut encoder = device.create_command_encoder(&Default::default());
+//! stft.encode(
+//!     input.slice(..),
+//!     output.slice(..),
+//!     scratch.slice(..),
+//!     &mut encoder,
+//! )?;
+//! queue.submit([encoder.finish()]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The code above only records GPU work. It has no CPU-side readback, so it is
+//! equally valid on native and on the web, where the caller drives submission
+//! from the browser event loop.
+
+#![warn(missing_docs)]
+#![warn(missing_debug_implementations)]
+#![warn(rust_2018_idioms)]
+
+pub mod error;
+pub mod template;
+
+pub use error::{Error, Result};
