@@ -51,8 +51,6 @@ impl<T> TypedElement for Complex<T> {
 pub struct TypedBufferSlice<'a, T: TypedElement> {
     slice: wgpu::BufferSlice<'a>,
     shape: [u64; 3],
-    len: u64,
-    byte_len: u64,
     _element: PhantomData<T>,
 }
 
@@ -63,8 +61,8 @@ impl<'a, T: TypedElement> TypedBufferSlice<'a, T> {
     /// shape overflows 64-bit arithmetic. A larger slice is allowed; the shape
     /// defines the region that will be used.
     pub fn new(slice: wgpu::BufferSlice<'a>, shape: [u64; 3]) -> Result<Self> {
-        let len = checked_product(shape)?;
-        let byte_len = len
+        let element_count = checked_product(shape)?;
+        let byte_len = element_count
             .checked_mul(T::BYTE_SIZE)
             .ok_or(Error::AddressOverflow {
                 what: "buffer shape",
@@ -80,8 +78,6 @@ impl<'a, T: TypedElement> TypedBufferSlice<'a, T> {
         Ok(Self {
             slice,
             shape,
-            len,
-            byte_len,
             _element: PhantomData,
         })
     }
@@ -89,23 +85,6 @@ impl<'a, T: TypedElement> TypedBufferSlice<'a, T> {
     /// The three-dimensional shape.
     pub fn shape(&self) -> [u64; 3] {
         self.shape
-    }
-
-    /// Number of elements: the product of the shape's dimensions.
-    pub fn len(&self) -> u64 {
-        self.len
-    }
-
-    /// Bytes covered by the shape.
-    ///
-    /// This is at most the underlying slice's size.
-    pub fn byte_len(&self) -> u64 {
-        self.byte_len
-    }
-
-    /// Whether the slice contains no elements.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     /// Unwrap the underlying raw slice.

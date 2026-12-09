@@ -334,8 +334,6 @@ fn typed_slice_requires_enough_but_allows_extra_bytes() {
 
     let view = TypedBufferSlice::<Complex<f32>>::new(backing.slice(..), [2, 4, 1]).unwrap();
     assert_eq!(view.shape(), [2, 4, 1]);
-    assert_eq!(view.len(), 8);
-    assert_eq!(view.byte_len(), 64);
     assert_eq!(view.size(), 256);
 
     assert!(

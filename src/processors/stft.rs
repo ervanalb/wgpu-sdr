@@ -438,9 +438,18 @@ impl<T> Stft<T> {
         }
 
         // The typed-slice invariant guarantees that the backing slices hold at
-        // least these many bytes, so the shape is the only length check needed.
-        let input_bytes = input.byte_len();
-        let required_output = output.byte_len();
+        // least these many bytes, so the shapes are the only length contract.
+        let input_bytes = chunks
+            .checked_mul(self.chunk_bytes())
+            .ok_or(Error::AddressOverflow {
+                what: "input byte length",
+            })?;
+        let required_output = frames
+            .checked_mul(chunk_samples)
+            .and_then(|count| count.checked_mul(COMPLEX_F32_BYTES))
+            .ok_or(Error::AddressOverflow {
+                what: "output byte length",
+            })?;
         let use_scratch = self.stages.len() > 1;
         let required_scratch = self.scratch_size(chunks);
 
