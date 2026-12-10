@@ -1,0 +1,343 @@
+//! End-to-end channelizer tests on a real (or software) wgpu adapter.
+//!
+//! When no adapter is available these tests print a skip notice and pass, so
+//! the suite remains usable on headless machines.
+
+mod common;
+
+use common::*;
+use wgpu_sdr::{Channelizer, Complex, Error, TypedBufferSlice};
+
+fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let gpu = gpu();
+    if gpu.is_none() {
+        eprintln!("wgpu-sdr tests: no wgpu adapter available, skipping GPU tests");
+    }
+    gpu
+}
+
+/// Run one channelizer call and return the emitted interleaved `f32`s.
+fn run_channelizer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    processor: &Channelizer,
+    spectra: &[f32],
+    width: usize,
+    rows: usize,
+) -> Vec<f32> {
+    assert_eq!(spectra.len(), rows * width * 2);
+
+    let input = storage_buffer(device, (rows * width * 8) as u64, "input");
+    queue.write_buffer(&input, 0, bytemuck::cast_slice(spectra));
+
+    let chunks = processor.output_chunks(rows as u64);
+    let output_size = processor.output_size(rows as u64);
+    // A zero-size wgpu buffer is awkward; the shaped region is empty either way.
+    let output = storage_buffer(device, output_size.max(8), "output");
+    let scratch = storage_buffer(device, processor.scratch_size(rows as u64), "scratch");
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("channelizer"),
+    });
+    processor
+        .encode(
+            device,
+            TypedBufferSlice::new(input.slice(..), [rows as u64, width as u64, 1])
+                .expect("input shape"),
+            TypedBufferSlice::new(
+                output.slice(..),
+                [chunks, u64::from(processor.output_chunk()), 1],
+            )
+            .expect("output shape"),
+            scratch.slice(..),
+            &mut encoder,
+        )
+        .expect("encode");
+    submit(device, queue, encoder);
+
+    let raw = read(device, queue, &output);
+    bytemuck::cast_slice::<u8, f32>(&raw[..output_size as usize]).to_vec()
+}
+
+fn assert_close(actual: &[f32], expected: &[Complex<f64>], label: &str) {
+    assert_eq!(actual.len(), expected.len() * 2, "{label}: length");
+    let mut worst = 0.0f64;
+    let mut worst_at = 0;
+    for (index, value) in expected.iter().enumerate() {
+        let error = (actual[2 * index] as f64 - value.re)
+            .abs()
+            .max((actual[2 * index + 1] as f64 - value.im).abs());
+        if error > worst {
+            worst = error;
+            worst_at = index;
+        }
+    }
+    assert!(
+        worst < 5e-3,
+        "{label}: max error {worst:e} at complex sample {worst_at}"
+    );
+}
+
+fn zeros(count: usize) -> Vec<Complex<f64>> {
+    vec![Complex::new(0.0, 0.0); count]
+}
+
+#[test]
+fn channelizer_matches_the_host_reference() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+
+    // (width, start, n_bins, left, right, output_chunk, rows)
+    let configs = [
+        (64usize, 10usize, 20usize, 7usize, 7usize, 16usize, 5usize),
+        (128, 64, 40, 0, 0, 8, 7),
+        (32, 0, 32, 0, 0, 32, 6),
+        (50, 3, 17, 5, 4, 11, 9),
+        (96, 40, 9, 11, 12, 5, 8),
+    ];
+
+    for (width, start, n_bins, left, right, output_chunk, rows) in configs {
+        let samples = f32_samples(rows * width * 2);
+        let processor =
+            Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+        let actual = run_channelizer(&device, &queue, &processor, &samples, width, rows);
+
+        let half = (left + n_bins + right) / 2;
+        let (expected, _, _) = reference_channelizer(
+            &complex_f64(&samples),
+            width,
+            start,
+            n_bins,
+            left,
+            right,
+            output_chunk,
+            &[],
+            &zeros(half),
+        );
+        assert_close(
+            &actual,
+            &expected,
+            &format!("w={width} start={start} n={n_bins} l={left} r={right} m={output_chunk}"),
+        );
+    }
+}
+
+#[test]
+fn channelizer_preserves_carry_and_overlap_across_calls() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let (width, start, n_bins, left, right, output_chunk) =
+        (64usize, 10usize, 20usize, 7usize, 7usize, 16usize);
+    let rows = 10usize;
+    let parts = [3usize, 4, 3];
+    let half = (left + n_bins + right) / 2;
+
+    let samples = f32_samples(rows * width * 2);
+    let spectra = complex_f64(&samples);
+    let processor = Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+
+    let mut reference_carry: Vec<Complex<f64>> = Vec::new();
+    let mut reference_overlap = zeros(half);
+    let mut offset = 0usize;
+    let mut combined = Vec::new();
+
+    for (part_index, &part) in parts.iter().enumerate() {
+        let call_samples = &samples[offset * width * 2..(offset + part) * width * 2];
+        let actual = run_channelizer(&device, &queue, &processor, call_samples, width, part);
+        let (expected, carry, overlap) = reference_channelizer(
+            &spectra[offset * width..(offset + part) * width],
+            width,
+            start,
+            n_bins,
+            left,
+            right,
+            output_chunk,
+            &reference_carry,
+            &reference_overlap,
+        );
+        assert_close(&actual, &expected, &format!("part {part_index}"));
+        combined.extend_from_slice(&actual);
+        reference_carry = carry;
+        reference_overlap = overlap;
+        offset += part;
+    }
+
+    // The concatenated calls must equal a single reference pass over the whole
+    // stream (up to the final remainder, which is not emitted).
+    let (whole, _, _) = reference_channelizer(
+        &spectra,
+        width,
+        start,
+        n_bins,
+        left,
+        right,
+        output_chunk,
+        &[],
+        &zeros(half),
+    );
+    assert_close(&combined, &whole, "combined calls");
+}
+
+#[test]
+fn channelizer_reconstructs_a_full_band_stft() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let chunk = 64usize;
+    let chunks = 8usize;
+    let samples = f32_samples(chunks * chunk * 2);
+
+    let spectra = stft_f32_output(&device, &queue, chunk, chunks, &samples);
+    let processor = Channelizer::new(&device, 0, chunk, 0, 0, chunk).unwrap();
+    let rows = 2 * chunks;
+    let output = run_channelizer(&device, &queue, &processor, &spectra, chunk, rows);
+
+    let half = chunk / 2;
+    let complex_count = chunks * chunk;
+    assert_eq!(output.len(), complex_count * 2);
+    for t in 0..complex_count - half {
+        let out = 2 * (half + t);
+        let input = 2 * t;
+        let error = (output[out] as f64 - samples[input] as f64)
+            .abs()
+            .max((output[out + 1] as f64 - samples[input + 1] as f64).abs());
+        assert!(
+            error < 5e-3,
+            "full-band reconstruction at sample {t}: error {error:e}"
+        );
+    }
+}
+
+#[test]
+fn channelizer_validates_configuration_and_slices() {
+    let Some((device, _queue)) = setup() else {
+        return;
+    };
+
+    // Odd transform length is rejected at construction.
+    let err = Channelizer::new(&device, 0, 2, 1, 0, 8).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidParameter { .. }),
+        "unexpected error: {err}"
+    );
+    let err = Channelizer::new(&device, 0, 4, 2, 2, 0).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidParameter { .. }),
+        "unexpected error: {err}"
+    );
+
+    let width = 16usize;
+    let rows = 3usize;
+    let (start, n_bins, left, right, output_chunk) = (10usize, 4usize, 2usize, 2usize, 8usize);
+    let processor = Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+    let chunks = processor.output_chunks(rows as u64);
+    let output_size = processor.output_size(rows as u64);
+    let scratch_size = processor.scratch_size(rows as u64);
+
+    let input = storage_buffer(&device, (width * rows * 8) as u64, "input");
+    // Extra room lets the wrong-shape case construct its typed slice.
+    let output = storage_buffer(
+        &device,
+        output_size.max(8) + output_chunk as u64 * 8,
+        "output",
+    );
+    let scratch = storage_buffer(&device, scratch_size, "scratch");
+
+    let encode = |input: TypedBufferSlice<'_, Complex<f32>>,
+                  output: TypedBufferSlice<'_, Complex<f32>>,
+                  scratch: wgpu::BufferSlice<'_>| {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("validation"),
+        });
+        processor.encode(&device, input, output, scratch, &mut encoder)
+    };
+
+    let input_shape = [rows as u64, width as u64, 1];
+    let output_shape = [chunks, output_chunk as u64, 1];
+
+    // Selected range extends past the input width.
+    let err = encode(
+        TypedBufferSlice::new(input.slice(..), [rows as u64, 12, 1]).unwrap(),
+        TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
+        scratch.slice(..),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidShape { name: "input", .. }),
+        "unexpected error: {err}"
+    );
+
+    // Wrong output shape.
+    let err = encode(
+        TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(..), [chunks + 1, output_chunk as u64, 1]).unwrap(),
+        scratch.slice(..),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidShape { name: "output", .. }),
+        "unexpected error: {err}"
+    );
+
+    // Scratch too small.
+    let err = encode(
+        TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
+        scratch.slice(0..scratch_size - 4),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::BufferSliceTooSmall {
+                name: "scratch",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+
+    // Scratch without COPY_SRC.
+    let no_copy = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("scratch without COPY_SRC"),
+        size: scratch_size,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let err = encode(
+        TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
+        no_copy.slice(..),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::MissingBufferUsage {
+                name: "scratch",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+
+    // Output without COPY_DST.
+    let no_copy_output = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("output without COPY_DST"),
+        size: output_size,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let err = encode(
+        TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
+        TypedBufferSlice::new(no_copy_output.slice(..), output_shape).unwrap(),
+        scratch.slice(..),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::MissingBufferUsage { name: "output", .. }),
+        "unexpected error: {err}"
+    );
+}

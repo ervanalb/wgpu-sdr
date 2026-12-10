@@ -322,6 +322,109 @@ pub fn assert_reassigned_close(
     }
 }
 
+/// Convert interleaved complex `f32` samples to `Complex<f64>`.
+pub fn complex_f64(samples: &[f32]) -> Vec<Complex<f64>> {
+    samples
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Complex::new(pair[0] as f64, pair[1] as f64))
+        .collect()
+}
+
+/// Host-side reference channelizer.
+///
+/// `spectra` holds `rows * input_width` complex samples in DC-centered bin
+/// order. `carry` and `overlap` are the persistent state from earlier calls
+/// (`overlap` must have `K / 2` entries). Returns the full output rows, the
+/// new remainder, and the new overlap.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn reference_channelizer(
+    spectra: &[Complex<f64>],
+    input_width: usize,
+    start_bin: usize,
+    n_bins: usize,
+    left_pad: usize,
+    right_pad: usize,
+    output_chunk: usize,
+    carry: &[Complex<f64>],
+    overlap: &[Complex<f64>],
+) -> (Vec<Complex<f64>>, Vec<Complex<f64>>, Vec<Complex<f64>>) {
+    use rustfft::FftPlanner;
+
+    let k = left_pad + n_bins + right_pad;
+    let half = k / 2;
+    assert_eq!(overlap.len(), half);
+    let rows = spectra.len() / input_width;
+
+    let mut planner = FftPlanner::<f64>::new();
+    let inverse = planner.plan_fft_inverse(k);
+
+    let mut stream: Vec<Complex<f64>> = carry.to_vec();
+    let mut previous = vec![Complex::new(0.0, 0.0); k];
+    for row in 0..rows {
+        let mut padded = vec![Complex::new(0.0, 0.0); k];
+        for bin in 0..n_bins {
+            padded[left_pad + bin] = spectra[row * input_width + start_bin + bin];
+        }
+        let mut time: Vec<Complex<f64>> = (0..k).map(|index| padded[(index + half) % k]).collect();
+        inverse.process(&mut time);
+
+        for index in 0..half {
+            let earlier = if row == 0 {
+                overlap[index]
+            } else {
+                previous[half + index]
+            };
+            stream.push(time[index] + earlier);
+        }
+        previous = time;
+    }
+
+    let new_overlap = previous[half..].to_vec();
+    let chunks = stream.len() / output_chunk;
+    let split = chunks * output_chunk;
+    let output = stream[..split].to_vec();
+    let new_carry = stream[split..].to_vec();
+    (output, new_carry, new_overlap)
+}
+
+/// Run an `f32` STFT and return its raw interleaved complex output.
+pub fn stft_f32_output(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    chunk: usize,
+    chunks: usize,
+    samples: &[f32],
+) -> Vec<f32> {
+    let stft = Stft::<f32>::new(device, chunk).expect("Stft::new");
+    let input_bytes = bytemuck::cast_slice::<f32, u8>(samples).len() as u64;
+    let input = storage_buffer(device, input_bytes, "stft input");
+    queue.write_buffer(&input, 0, bytemuck::cast_slice(samples));
+    let output = storage_buffer(device, stft.output_size(chunks as u64), "stft output");
+    let scratch = storage_buffer(
+        device,
+        stft.scratch_size(chunks as u64).max(4),
+        "stft scratch",
+    );
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("stft helper"),
+    });
+    stft.encode(
+        device,
+        TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1])
+            .expect("input shape"),
+        TypedBufferSlice::new(output.slice(..), [2 * chunks as u64, chunk as u64, 1])
+            .expect("output shape"),
+        scratch.slice(..),
+        &mut encoder,
+    )
+    .expect("encode");
+    submit(device, queue, encoder);
+    bytemuck::cast_slice(&read(device, queue, &output)).to_vec()
+}
+
 /// Convert complex interleaved `f32` samples to the reference stream.
 pub fn stream_f32(input: &[f32]) -> Vec<(f64, f64)> {
     input

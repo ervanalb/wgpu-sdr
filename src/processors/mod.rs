@@ -1,7 +1,8 @@
 //! High-level GPU processors.
 //!
-//! The included processors are [`Stft`] and [`ReassignedSpectrogram`]. They
-//! share framing and overlap state through the private helpers in this module.
+//! The included processors are [`Stft`], [`ReassignedSpectrogram`], and
+//! [`Channelizer`]. They share framing and FFT plumbing through the private
+//! helpers in this module.
 //!
 //! A processor owns every GPU resource that does not depend on a particular
 //! input: compiled pipelines, bind-group layouts, twiddle tables, windows, and
@@ -42,9 +43,11 @@
 //! device's maximum storage-buffer binding size. Shader indices are relative
 //! to the bound slice.
 
+pub mod channelizer;
 pub mod reassigned;
 mod shared;
 pub mod stft;
 
+pub use channelizer::Channelizer;
 pub use reassigned::{ReassignedBin, ReassignedSpectrogram};
 pub use stft::Stft;

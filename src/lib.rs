@@ -45,10 +45,13 @@
 //! Run-to-run state (such as the STFT overlap history) lives in a buffer owned
 //! by the processor and is not part of the `encode` signature.
 //!
-//! Two processors are included: [`Stft`] and [`ReassignedSpectrogram`]. They
-//! share framing, overlap state, input normalization, and GPU plumbing; the
-//! reassigned variant computes two extra FFTs and emits
-//! `[power, time adjustment, frequency adjustment]` cells.
+//! Three processors are included: [`Stft`], [`ReassignedSpectrogram`], and
+//! [`Channelizer`]. They share framing, overlap state, input normalization,
+//! and GPU plumbing. The reassigned variant computes two extra FFTs and emits
+//! `[power, time adjustment, frequency adjustment]` cells; the channelizer
+//! selects a bin range, inverse-transforms it with an arbitrary-length
+//! Bluestein FFT, overlap-adds the rows, and repacks the result into fixed-size
+//! output chunks.
 //!
 //! # Example
 //!
@@ -109,5 +112,5 @@ pub mod slice;
 
 pub use error::{Error, Result};
 pub use num_complex::Complex;
-pub use processors::{ReassignedBin, ReassignedSpectrogram, Stft};
+pub use processors::{Channelizer, ReassignedBin, ReassignedSpectrogram, Stft};
 pub use slice::{TypedBufferSlice, TypedElement};

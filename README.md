@@ -24,7 +24,9 @@ compiler; WGSL braces in the template literals are doubled (`{{` / `}}`).
 
 The Stockham radix-4/2 FFT is an in-house implementation. A plan decomposes an
 `N`-point transform into radix-4 stages plus an optional final radix-2 stage,
-with a precomputed twiddle table.
+with a precomputed twiddle table. Arbitrary lengths use Bluestein's algorithm,
+which reduces an `n`-point DFT to a power-of-two convolution evaluated with the
+same stages.
 
 ### 2. Processors (primary API)
 
@@ -125,6 +127,45 @@ calls:
 | output  | `[2 * n, chunk_size, 1]` | `2 * n * chunk_size * 12` |
 | scratch | raw | `ReassignedSpectrogram::scratch_size(n)` |
 
+### Channelizer — `Channelizer`
+
+Converts a stream of complex spectra (typically the STFT output) back to a
+complex time-domain signal at a reduced rate. Construction parameters are the
+selected bin range `start_bin..start_bin + N`, left/right zero padding `L` and
+`R`, and the output row length `M`; the synthesis transform length
+`K = L + N + R` must be even.
+
+For each input row the processor:
+
+1. copies the `N` selected bins into a zero-filled length-`K` spectrum at
+   offset `L`,
+2. undoes the DC-centered shift by rotating the array left by `K / 2`,
+3. computes the unnormalized inverse DFT of size `K` with Bluestein's
+   algorithm (arbitrary length, GPU-accelerated by the in-house power-of-two
+   FFT),
+4. overlap-adds the row with the previous row's second half, and
+5. repacks the resulting stream into full `M`-sample output rows on the CPU;
+   the final partial row is carried into the next call.
+
+If the input rows are `C`-bin STFT frames with hop `C / 2`, the output sample
+rate is `K / C` times the original, so `K < C` decimates and `K > C`
+interpolates. `L = R` centers the selected band at DC; `L - R` shifts its
+center. The output stream begins half a synthesis frame early (the STFT's
+implicit silence prefix); the last half-row is retained until the next call.
+
+The persistent overlap-add and remainder state live in processor-owned buffers;
+`Channelizer::reset_state` starts a new stream. Because the remainder changes
+`output_chunks`, query `Channelizer::output_size(rows)` (or
+`output_chunks(rows)`) immediately before `encode`.
+
+Buffer contract for `n` input rows (all slices must not alias):
+
+| buffer  | shape | usage |
+|---------|-------|-------|
+| input   | `[n, input_width, 1]` | `STORAGE` |
+| output  | `[output_chunks(n), M, 1]` | `COPY_DST` (assembled by buffer copies) |
+| scratch | raw, `Channelizer::scratch_size(n)` | `STORAGE | COPY_SRC` |
+
 ## Example
 
 ```rust,no_run
@@ -183,11 +224,12 @@ cargo test
 Unit tests pin the FFT plan against a direct DFT and validate every generated
 WGSL module with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga).
 
-Integration tests run the STFT and reassigned spectrogram end to end on any
-available wgpu adapter (native or software) and compare against an independent
-host reference that uses [rustfft](https://crates.io/crates/rustfft) for each
-frame. The reassigned tests also check that fractional tones, impulses, and
-STFT power land where they should. Tests skip automatically when no adapter is
+Integration tests run the STFT, reassigned spectrogram, and channelizer end to
+end on any available wgpu adapter (native or software) and compare against
+independent host references. The reassigned tests also check that fractional
+tones, impulses, and STFT power land where they should, and the channelizer
+tests include a full-band STFT-to-time reconstruction plus chunk-carry
+continuation across calls. Tests skip automatically when no adapter is
 available. Headless Linux works with Mesa's llvmpipe through wgpu's GL backend.
 
 The crate itself compiles for `wasm32-unknown-unknown`:
