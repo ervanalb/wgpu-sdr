@@ -143,22 +143,29 @@ For each input row the processor:
 3. computes the unnormalized inverse DFT of size `K` with Bluestein's
    algorithm (arbitrary length, GPU-accelerated by the in-house power-of-two
    FFT),
-4. overlap-adds the row with the previous row's second half, and
+4. overlap-adds pairs of rows into one `K`-sample chunk, and
 5. repacks the resulting stream into full `M`-sample output rows on the CPU;
    the final partial row is carried into the next call.
+
+The number of input rows passed to one `encode` call must be even. The
+overlap-add state holds three logical half-chunks: the pending output first
+half (a sum of two windowed contributions) and the previous row's second half,
+stored as two `K / 2`-sample values. This delays the stream by one half-chunk,
+so each pair of rows produces one `K`-sample chunk. With full-band input and
+`M = K`, the output is delayed by exactly one chunk: the first chunk is zeros
+and the last input chunk is still pending.
 
 If the input rows are `C`-bin STFT frames with hop `C / 2`, the output sample
 rate is `K / C` times the original, so `K < C` decimates and `K > C`
 interpolates. `L = R` centers the selected band at DC; `L - R` shifts its
-center. The output stream begins half a synthesis frame early (the STFT's
-implicit silence prefix); the last half-row is retained until the next call.
+center.
 
 The persistent overlap-add and remainder state live in processor-owned buffers;
 `Channelizer::reset_state` starts a new stream. Because the remainder changes
 `output_chunks`, query `Channelizer::output_size(rows)` (or
 `output_chunks(rows)`) immediately before `encode`.
 
-Buffer contract for `n` input rows (all slices must not alias):
+Buffer contract for `n` input rows (`n` even; all slices must not alias):
 
 | buffer  | shape | usage |
 |---------|-------|-------|

@@ -27,6 +27,13 @@ pub enum Error {
         minimum: usize,
     },
 
+    /// The channelizer requires an even number of input rows so that the
+    /// overlap-add always completes whole output chunks.
+    OddRowCount {
+        /// Number of rows supplied.
+        rows: u64,
+    },
+
     /// A processor configuration parameter is invalid.
     InvalidParameter {
         /// Parameter name.
@@ -149,6 +156,10 @@ impl fmt::Display for Error {
             Error::InvalidTransformLength { length, minimum } => write!(
                 f,
                 "invalid transform length {length}: expected at least {minimum}"
+            ),
+            Error::OddRowCount { rows } => write!(
+                f,
+                "input has {rows} rows; the channelizer requires a multiple of two"
             ),
             Error::InvalidParameter { name, reason } => {
                 write!(f, "invalid {name}: {reason}")

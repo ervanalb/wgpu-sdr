@@ -335,9 +335,10 @@ pub fn complex_f64(samples: &[f32]) -> Vec<Complex<f64>> {
 /// Host-side reference channelizer.
 ///
 /// `spectra` holds `rows * input_width` complex samples in DC-centered bin
-/// order. `carry` and `overlap` are the persistent state from earlier calls
-/// (`overlap` must have `K / 2` entries). Returns the full output rows, the
-/// new remainder, and the new overlap.
+/// order; `rows` must be even. `carry` and `overlap` are the persistent state
+/// from earlier calls (`overlap` must have `K` entries: the pending output
+/// first half followed by the previous row's second half). Returns the full
+/// output rows, the new remainder, and the new overlap.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn reference_channelizer(
     spectra: &[Complex<f64>],
@@ -354,34 +355,49 @@ pub fn reference_channelizer(
 
     let k = left_pad + n_bins + right_pad;
     let half = k / 2;
-    assert_eq!(overlap.len(), half);
+    assert_eq!(overlap.len(), k);
     let rows = spectra.len() / input_width;
+    assert!(
+        rows.is_multiple_of(2),
+        "channelizer input rows must be even"
+    );
 
     let mut planner = FftPlanner::<f64>::new();
     let inverse = planner.plan_fft_inverse(k);
-
-    let mut stream: Vec<Complex<f64>> = carry.to_vec();
-    let mut previous = vec![Complex::new(0.0, 0.0); k];
-    for row in 0..rows {
+    let transform = |row: usize| {
         let mut padded = vec![Complex::new(0.0, 0.0); k];
         for bin in 0..n_bins {
             padded[left_pad + bin] = spectra[row * input_width + start_bin + bin];
         }
         let mut time: Vec<Complex<f64>> = (0..k).map(|index| padded[(index + half) % k]).collect();
         inverse.process(&mut time);
+        time
+    };
+
+    let mut pending = overlap[..half].to_vec();
+    let mut earlier = overlap[half..].to_vec();
+    let mut stream: Vec<Complex<f64>> = carry.to_vec();
+
+    for pair in 0..rows / 2 {
+        let first = transform(2 * pair);
+        let second = transform(2 * pair + 1);
+
+        // First half: the pending reconstructed half-chunk. Second half: the
+        // previous row's second half plus this row's first half.
+        stream.extend_from_slice(&pending);
+        for index in 0..half {
+            stream.push(earlier[index] + first[index]);
+        }
 
         for index in 0..half {
-            let earlier = if row == 0 {
-                overlap[index]
-            } else {
-                previous[half + index]
-            };
-            stream.push(time[index] + earlier);
+            pending[index] = first[half + index] + second[index];
+            earlier[index] = second[half + index];
         }
-        previous = time;
     }
 
-    let new_overlap = previous[half..].to_vec();
+    let mut new_overlap = pending;
+    new_overlap.extend_from_slice(&earlier);
+
     let chunks = stream.len() / output_chunk;
     let split = chunks * output_chunk;
     let output = stream[..split].to_vec();

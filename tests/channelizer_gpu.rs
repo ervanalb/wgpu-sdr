@@ -88,12 +88,12 @@ fn channelizer_matches_the_host_reference() {
         return;
     };
 
-    // (width, start, n_bins, left, right, output_chunk, rows)
+    // (width, start, n_bins, left, right, output_chunk, rows); rows even.
     let configs = [
-        (64usize, 10usize, 20usize, 7usize, 7usize, 16usize, 5usize),
-        (128, 64, 40, 0, 0, 8, 7),
+        (64usize, 10usize, 20usize, 7usize, 7usize, 16usize, 6usize),
+        (128, 64, 40, 0, 0, 8, 8),
         (32, 0, 32, 0, 0, 32, 6),
-        (50, 3, 17, 5, 4, 11, 9),
+        (50, 3, 17, 5, 4, 11, 10),
         (96, 40, 9, 11, 12, 5, 8),
     ];
 
@@ -103,7 +103,7 @@ fn channelizer_matches_the_host_reference() {
             Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
         let actual = run_channelizer(&device, &queue, &processor, &samples, width, rows);
 
-        let half = (left + n_bins + right) / 2;
+        let k = left + n_bins + right;
         let (expected, _, _) = reference_channelizer(
             &complex_f64(&samples),
             width,
@@ -113,7 +113,7 @@ fn channelizer_matches_the_host_reference() {
             right,
             output_chunk,
             &[],
-            &zeros(half),
+            &zeros(k),
         );
         assert_close(
             &actual,
@@ -131,15 +131,15 @@ fn channelizer_preserves_carry_and_overlap_across_calls() {
     let (width, start, n_bins, left, right, output_chunk) =
         (64usize, 10usize, 20usize, 7usize, 7usize, 16usize);
     let rows = 10usize;
-    let parts = [3usize, 4, 3];
-    let half = (left + n_bins + right) / 2;
+    let parts = [4usize, 2, 4];
+    let k = left + n_bins + right;
 
     let samples = f32_samples(rows * width * 2);
     let spectra = complex_f64(&samples);
     let processor = Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
 
     let mut reference_carry: Vec<Complex<f64>> = Vec::new();
-    let mut reference_overlap = zeros(half);
+    let mut reference_overlap = zeros(k);
     let mut offset = 0usize;
     let mut combined = Vec::new();
 
@@ -175,7 +175,7 @@ fn channelizer_preserves_carry_and_overlap_across_calls() {
         right,
         output_chunk,
         &[],
-        &zeros(half),
+        &zeros(k),
     );
     assert_close(&combined, &whole, "combined calls");
 }
@@ -194,19 +194,28 @@ fn channelizer_reconstructs_a_full_band_stft() {
     let rows = 2 * chunks;
     let output = run_channelizer(&device, &queue, &processor, &spectra, chunk, rows);
 
-    let half = chunk / 2;
-    let complex_count = chunks * chunk;
-    assert_eq!(output.len(), complex_count * 2);
-    for t in 0..complex_count - half {
-        let out = 2 * (half + t);
-        let input = 2 * t;
-        let error = (output[out] as f64 - samples[input] as f64)
-            .abs()
-            .max((output[out + 1] as f64 - samples[input + 1] as f64).abs());
+    // One chunk of delay: the first output chunk is the implicit silence
+    // prefix, each later chunk is the previous input chunk, and the last input
+    // chunk is still pending in the channelizer state.
+    assert_eq!(output.len(), chunks * chunk * 2);
+    for (index, &value) in output.iter().take(chunk * 2).enumerate() {
         assert!(
-            error < 5e-3,
-            "full-band reconstruction at sample {t}: error {error:e}"
+            (value as f64).abs() < 5e-3,
+            "first chunk should be silent, sample {index} is {value}"
         );
+    }
+    for j in 1..chunks {
+        for index in 0..chunk * 2 {
+            let out = (j * chunk) * 2 + index;
+            let input = ((j - 1) * chunk) * 2 + index;
+            let error = (output[out] as f64 - samples[input] as f64).abs();
+            assert!(
+                error < 5e-3,
+                "chunk {j}, sample {index}: got {} expected {}",
+                output[out],
+                samples[input]
+            );
+        }
     }
 }
 
@@ -229,7 +238,7 @@ fn channelizer_validates_configuration_and_slices() {
     );
 
     let width = 16usize;
-    let rows = 3usize;
+    let rows = 4usize;
     let (start, n_bins, left, right, output_chunk) = (10usize, 4usize, 2usize, 2usize, 8usize);
     let processor = Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
     let chunks = processor.output_chunks(rows as u64);
@@ -256,6 +265,18 @@ fn channelizer_validates_configuration_and_slices() {
 
     let input_shape = [rows as u64, width as u64, 1];
     let output_shape = [chunks, output_chunk as u64, 1];
+
+    // An odd number of rows cannot be paired for overlap-add.
+    let err = encode(
+        TypedBufferSlice::new(input.slice(..), [3, width as u64, 1]).unwrap(),
+        TypedBufferSlice::new(output.slice(..), [0, output_chunk as u64, 1]).unwrap(),
+        scratch.slice(..),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::OddRowCount { rows: 3 }),
+        "unexpected error: {err}"
+    );
 
     // Selected range extends past the input width.
     let err = encode(

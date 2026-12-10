@@ -30,14 +30,17 @@
 //!    Bluestein transform ([`crate::fft::BluesteinPlan`]); the forward STFT's
 //!    `1 / chunk_size` scale is what makes this reconstruct windowed time
 //!    samples,
-//! 4. overlap-adds the result with the previous row's second half. Adjacent
-//!    STFT rows overlap by 50%, so row `f` contributes its first `K / 2`
-//!    samples plus the previous row's last `K / 2` samples; its own last
-//!    `K / 2` samples become the overlap for the next row.
+//! 4. overlap-adds pairs of rows into one `K`-sample output chunk. The number
+//!    of input rows must be even. The persistent state holds three logical
+//!    half-chunks: the first half of the next output chunk (a sum of two
+//!    windowed contributions) and the previous row's second half (the known
+//!    contribution to the next chunk's second half). Stored as two
+//!    `K / 2`-sample values `(s, d)`, this delays the stream by one half-chunk
+//!    and makes each pair of rows produce exactly one `K`-sample chunk.
 //!
 //! After the rotation, the selected band starts at bin
 //! `(L - K / 2) mod K`, so `L = R` centers it at DC, while `L - R` shifts its
-//! center. Each input row yields `K / 2` non-overlapping time samples.
+//! center. Each pair of input rows yields `K` non-overlapping time samples.
 //!
 //! # Sample rate
 //!
@@ -49,17 +52,18 @@
 //!
 //! # Streaming state
 //!
-//! An instance tracks one stream. It owns two persistent states:
+//! An instance tracks one stream and requires an even number of input rows per
+//! call. It owns two persistent states:
 //!
-//! - the previous row's last `K / 2` samples, which the next call adds into
-//!   its first row, and
+//! - `(s, d)`: the pending output half-chunk and the previous row's second
+//!   half, each `K / 2` samples, and
 //! - a remainder of fewer than `M` samples left over from the previous call's
 //!   output repacking.
 //!
-//! Because the output begins with the first row's first half (the STFT's
-//! implicit silence prefix), the stream is aligned half a synthesis frame
-//! before the first input frame's center. The last half-row is retained for
-//! the next call. Call [`Channelizer::reset_state`] to start a new stream.
+//! For full-band input with `M = K`, the output is delayed by exactly one
+//! chunk: the first output chunk is the STFT's implicit silence prefix and the
+//! last input chunk is still pending. Call [`Channelizer::reset_state`] to
+//! start a new stream.
 //!
 //! # Output
 //!
@@ -187,7 +191,7 @@ impl Channelizer {
             .ok_or(Error::AddressOverflow {
                 what: "channelizer transform length",
             })?;
-        if length_usize < 2 || length_usize % 2 != 0 {
+        if length_usize < 2 || !length_usize.is_multiple_of(2) {
             return Err(Error::InvalidParameter {
                 name: "left_pad + n_bins + right_pad",
                 reason: "must be an even number of at least 2",
@@ -235,7 +239,11 @@ impl Channelizer {
             wgpu::BufferUsages::STORAGE,
         );
 
-        let overlap_bytes = u64::from(half_length).max(1) * COMPLEX_F32_BYTES;
+        // Overlap state is `(s, d)`: the pending output first half and the
+        // previous row's second half, each `K / 2` samples. Two buffers are
+        // ping-ponged because the last row pair writes the next state while
+        // the first pair reads the current one.
+        let overlap_bytes = u64::from(length) * COMPLEX_F32_BYTES;
         let overlap = std::array::from_fn(|index| {
             shared::storage_buffer(
                 device,
@@ -415,9 +423,12 @@ impl Channelizer {
 
     /// Number of full output rows produced by `input_rows` input rows.
     ///
-    /// Accounts for the persistent remainder from earlier calls.
+    /// `input_rows` must be even. Every pair of rows produces one
+    /// `transform_length()`-sample chunk, so `M == transform_length()` yields
+    /// exactly `input_rows / 2` output rows. Accounts for the persistent
+    /// remainder from earlier calls.
     pub fn output_chunks(&self, input_rows: u64) -> u64 {
-        let produced = input_rows.saturating_mul(u64::from(self.half_length));
+        let produced = (input_rows / 2).saturating_mul(u64::from(self.length));
         let total = u64::from(self.carry_len.get()).saturating_add(produced);
         total / u64::from(self.output_chunk)
     }
@@ -480,7 +491,8 @@ impl Channelizer {
     /// [`min_storage_buffer_offset_alignment`](wgpu::Limits::min_storage_buffer_offset_alignment).
     ///
     /// The input may contain at most
-    /// `device.limits().max_compute_workgroups_per_dimension` rows per call.
+    /// `device.limits().max_compute_workgroups_per_dimension` rows per call,
+    /// and the number of rows must be even (the overlap-add consumes pairs).
     /// Nothing is submitted; the caller finishes and submits the encoder.
     pub fn encode(
         &self,
@@ -504,12 +516,16 @@ impl Channelizer {
         if rows == 0 {
             return Ok(());
         }
+        if !rows.is_multiple_of(2) {
+            return Err(Error::OddRowCount { rows });
+        }
         if rows > u64::from(self.max_frames) {
             return Err(Error::TooManyFrames {
                 frames: rows,
                 maximum: self.max_frames,
             });
         }
+        let pairs = rows / 2;
 
         let expected_chunks = self.output_chunks(rows);
         let output_shape = output.shape();
@@ -626,6 +642,7 @@ impl Channelizer {
             shared::bind_slice(&region1_slice, region_bytes),
         ];
         let rows_u32 = rows as u32;
+        let pairs_u32 = pairs as u32;
         let widest = self.padded_fft_length.div_ceil(WORKGROUP_SIZE);
 
         let stream_region;
@@ -686,8 +703,8 @@ impl Channelizer {
             pass.set_bind_group(0, &postprocess, &[]);
             pass.dispatch_workgroups(self.length.div_ceil(WORKGROUP_SIZE), rows_u32, 1);
 
-            // 50% overlap-add; the last row's second half becomes the next
-            // call's overlap.
+            // Pairwise 50% overlap-add. Each pair emits one K-sample chunk;
+            // the last pair stores the next call's (s, d) state.
             stream_region = 1 - time_region;
             next_overlap = 1 - self.overlap_active.get();
             let overlap = self.bind_group(
@@ -703,7 +720,7 @@ impl Channelizer {
             );
             pass.set_pipeline(&self.overlap_pipeline);
             pass.set_bind_group(0, &overlap, &[]);
-            pass.dispatch_workgroups(self.half_length.div_ceil(WORKGROUP_SIZE), rows_u32, 1);
+            pass.dispatch_workgroups(self.half_length.div_ceil(WORKGROUP_SIZE), pairs_u32, 1);
         }
 
         // Repack the reduced stream into full M-sample output rows on the CPU:
@@ -715,7 +732,7 @@ impl Channelizer {
         let stream_offset = scratch.offset() + if stream_region == 0 { 0 } else { stride };
 
         let carried = u64::from(self.carry_len.get());
-        let produced = rows.saturating_mul(u64::from(self.half_length));
+        let produced = pairs.saturating_mul(u64::from(self.length));
         let total = carried + produced;
         let chunk = u64::from(self.output_chunk);
         let chunks = total / chunk;
@@ -745,6 +762,11 @@ impl Channelizer {
             );
         }
 
+        // The new remainder is a suffix of (old remainder + stream), so it can
+        // reuse a suffix of the old remainder. If both lived in one buffer,
+        // that self-copy would overlap, which `copy_buffer_to_buffer` forbids.
+        // Writing into the other buffer keeps every source and destination
+        // range disjoint.
         let mut filled = 0u64;
         if split < carried {
             let length = carried - split;
@@ -994,15 +1016,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     )
 }
 
-/// WGSL for the 50% overlap-add reduce.
+/// WGSL for the pairwise 50% overlap-add reduce.
+///
+/// Each workgroup row handles one pair of IFFT rows and emits one `K`-sample
+/// chunk. `state_in`/`state_out` hold `(s, d)`: the pending output first half
+/// and the previous row's second half, each `HALF` samples.
 fn overlap_shader(k: u32) -> String {
     let half = k / 2;
     format!(
         r#"
 @group(0) @binding(0) var<storage, read_write> time: array<vec2<f32>>;
 @group(0) @binding(1) var<storage, read_write> stream: array<vec2<f32>>;
-@group(0) @binding(2) var<storage, read> previous: array<vec2<f32>>;
-@group(0) @binding(3) var<storage, read_write> next: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read> state_in: array<vec2<f32>>;
+@group(0) @binding(3) var<storage, read_write> state_out: array<vec2<f32>>;
 
 const K: u32 = {k}u;
 const HALF: u32 = {half}u;
@@ -1013,19 +1039,37 @@ fn main(
     @builtin(num_workgroups) groups: vec3<u32>,
 ) {{
     let index = gid.x;
-    let row = gid.y;
+    let pair = gid.y;
     if (index >= HALF) {{ return; }}
+    let pairs = groups.y;
 
-    let rows = groups.y;
-    let base = row * K;
-    var earlier = previous[index];
-    if (row > 0u) {{
-        earlier = time[(row - 1u) * K + HALF + index];
+    let row0 = pair * 2u;
+    let row1 = row0 + 1u;
+    let a0 = time[row0 * K + index];
+    let b0 = time[row0 * K + HALF + index];
+    let a1 = time[row1 * K + index];
+    let b1 = time[row1 * K + HALF + index];
+
+    var pending: vec2<f32>;
+    var overlap: vec2<f32>;
+    if (pair == 0u) {{
+        pending = state_in[index];
+        overlap = state_in[HALF + index];
+    }} else {{
+        let earlier_row = row0 - 2u;
+        let middle_row = row0 - 1u;
+        pending = time[earlier_row * K + HALF + index] + time[middle_row * K + index];
+        overlap = time[middle_row * K + HALF + index];
     }}
-    stream[row * HALF + index] = time[base + index] + earlier;
 
-    if (row == rows - 1u) {{
-        next[index] = time[base + HALF + index];
+    // Chunk first half is the one-half-chunk-delayed reconstructed sample; the
+    // second half completes from the previous overlap and the current row.
+    stream[pair * K + index] = pending;
+    stream[pair * K + HALF + index] = overlap + a0;
+
+    if (pair == pairs - 1u) {{
+        state_out[index] = b0 + a1;
+        state_out[HALF + index] = b1;
     }}
 }}
 "#,
