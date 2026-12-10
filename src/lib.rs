@@ -34,10 +34,11 @@
 //!
 //! - a constructor taking the operation's configuration plus the `&Device`
 //!   (and `&Queue` only when uploading initial data requires it),
-//! - [`Stft::scratch_size`] (and similar helpers) to size a scratch buffer,
+//! - [`Stft::scratch_size`] (and similar helpers) to size each required
+//!   scratch buffer,
 //! - `encode(device, input, output, scratch, &mut CommandEncoder)`, which
 //!   validates the buffer slices and records every dispatch into the caller's
-//!   encoder.
+//!   encoder. Processors may take one or more scratch slices.
 //!
 //! `encode` never mutates the input, so the same input can feed several
 //! processors. Scratch memory is never assumed to be initialized and never

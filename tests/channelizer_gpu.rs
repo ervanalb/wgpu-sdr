@@ -34,7 +34,9 @@ fn run_channelizer(
     let output_size = processor.output_size(rows as u64);
     // A zero-size wgpu buffer is awkward; the shaped region is empty either way.
     let output = storage_buffer(device, output_size.max(8), "output");
-    let scratch = storage_buffer(device, processor.scratch_size(rows as u64), "scratch");
+    let scratch_size = processor.scratch_size(rows as u64);
+    let scratch0 = storage_buffer(device, scratch_size, "scratch0");
+    let scratch1 = storage_buffer(device, scratch_size, "scratch1");
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("channelizer"),
@@ -49,7 +51,7 @@ fn run_channelizer(
                 [chunks, u64::from(processor.output_chunk()), 1],
             )
             .expect("output shape"),
-            scratch.slice(..),
+            [scratch0.slice(..), scratch1.slice(..)],
             &mut encoder,
         )
         .expect("encode");
@@ -318,11 +320,12 @@ fn channelizer_validates_configuration_and_slices() {
         output_size.max(8) + output_chunk as u64 * 8,
         "output",
     );
-    let scratch = storage_buffer(&device, scratch_size, "scratch");
+    let scratch0 = storage_buffer(&device, scratch_size, "scratch0");
+    let scratch1 = storage_buffer(&device, scratch_size, "scratch1");
 
     let encode = |input: TypedBufferSlice<'_, Complex<f32>>,
                   output: TypedBufferSlice<'_, Complex<f32>>,
-                  scratch: wgpu::BufferSlice<'_>| {
+                  scratch: [wgpu::BufferSlice<'_>; 2]| {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("validation"),
         });
@@ -336,7 +339,7 @@ fn channelizer_validates_configuration_and_slices() {
     let err = encode(
         TypedBufferSlice::new(input.slice(..), [3, width as u64, 1]).unwrap(),
         TypedBufferSlice::new(output.slice(..), [0, output_chunk as u64, 1]).unwrap(),
-        scratch.slice(..),
+        [scratch0.slice(..), scratch1.slice(..)],
     )
     .unwrap_err();
     assert!(
@@ -348,7 +351,7 @@ fn channelizer_validates_configuration_and_slices() {
     let err = encode(
         TypedBufferSlice::new(input.slice(..), [rows as u64, 12, 1]).unwrap(),
         TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
-        scratch.slice(..),
+        [scratch0.slice(..), scratch1.slice(..)],
     )
     .unwrap_err();
     assert!(
@@ -360,7 +363,7 @@ fn channelizer_validates_configuration_and_slices() {
     let err = encode(
         TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
         TypedBufferSlice::new(output.slice(..), [chunks + 1, output_chunk as u64, 1]).unwrap(),
-        scratch.slice(..),
+        [scratch0.slice(..), scratch1.slice(..)],
     )
     .unwrap_err();
     assert!(
@@ -372,14 +375,14 @@ fn channelizer_validates_configuration_and_slices() {
     let err = encode(
         TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
         TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
-        scratch.slice(0..scratch_size - 4),
+        [scratch0.slice(0..scratch_size - 4), scratch1.slice(..)],
     )
     .unwrap_err();
     assert!(
         matches!(
             err,
             Error::BufferSliceTooSmall {
-                name: "scratch",
+                name: "scratch[0]",
                 ..
             }
         ),
@@ -396,17 +399,29 @@ fn channelizer_validates_configuration_and_slices() {
     let err = encode(
         TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
         TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
-        no_copy.slice(..),
+        [no_copy.slice(..), scratch1.slice(..)],
     )
     .unwrap_err();
     assert!(
         matches!(
             err,
             Error::MissingBufferUsage {
-                name: "scratch",
+                name: "scratch[0]",
                 ..
             }
         ),
+        "unexpected error: {err}"
+    );
+
+    // Both scratch slices must come from distinct GPU buffers.
+    let err = encode(
+        TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(..), output_shape).unwrap(),
+        [scratch0.slice(..), scratch0.slice(..)],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::ScratchBuffersAlias),
         "unexpected error: {err}"
     );
 
@@ -420,7 +435,7 @@ fn channelizer_validates_configuration_and_slices() {
     let err = encode(
         TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
         TypedBufferSlice::new(no_copy_output.slice(..), output_shape).unwrap(),
-        scratch.slice(..),
+        [scratch0.slice(..), scratch1.slice(..)],
     )
     .unwrap_err();
     assert!(

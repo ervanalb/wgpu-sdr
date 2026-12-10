@@ -363,7 +363,6 @@ pub(crate) fn stage_shader(
             workgroup_size,
             p: stage.p,
             src_type,
-            src_access: "read",
             fusion: &fusion,
         },
     )
@@ -433,11 +432,7 @@ pub(crate) fn build_stage_pipelines(
 }
 
 /// Render a plain FFT stage: no overlap assembly or fusion, just buffered I/O.
-///
-/// `src_access` is `"read"` for an ordinary source binding or `"read_write"`
-/// when the caller binds two disjoint regions of one buffer as source and
-/// destination and needs their usage scopes to agree.
-pub(crate) fn plain_stage_shader(chunk_size: u32, stage: &FftStage, src_access: &str) -> String {
+pub(crate) fn plain_stage_shader(chunk_size: u32, stage: &FftStage) -> String {
     let fusion = IoFusion::plain();
     render_stage(
         stage.radix,
@@ -446,7 +441,6 @@ pub(crate) fn plain_stage_shader(chunk_size: u32, stage: &FftStage, src_access: 
             workgroup_size: WORKGROUP_SIZE,
             p: stage.p,
             src_type: SRC_TYPE_F32,
-            src_access,
             fusion: &fusion,
         },
     )
@@ -461,7 +455,6 @@ pub(crate) fn build_plain_stage_pipelines(
     layout: &wgpu::PipelineLayout,
     plan: &FftPlan,
     chunk_size: u32,
-    src_access: &str,
     label: &str,
 ) -> Vec<StagePipeline> {
     plan.stages()
@@ -471,7 +464,7 @@ pub(crate) fn build_plain_stage_pipelines(
             pipeline: create_pipeline(
                 device,
                 layout,
-                &plain_stage_shader(chunk_size, stage, src_access),
+                &plain_stage_shader(chunk_size, stage),
                 &format!("{label} stage {index}"),
             ),
             workgroups: stage.groups(chunk_size).div_ceil(WORKGROUP_SIZE),

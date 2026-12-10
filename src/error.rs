@@ -34,6 +34,10 @@ pub enum Error {
         rows: u64,
     },
 
+    /// The processor requires multiple distinct scratch buffers, but two of
+    /// the supplied slices refer to the same GPU buffer.
+    ScratchBuffersAlias,
+
     /// A processor configuration parameter is invalid.
     InvalidParameter {
         /// Parameter name.
@@ -161,6 +165,9 @@ impl fmt::Display for Error {
                 f,
                 "input has {rows} rows; the channelizer requires a multiple of two"
             ),
+            Error::ScratchBuffersAlias => {
+                write!(f, "scratch slices must refer to distinct GPU buffers")
+            }
             Error::InvalidParameter { name, reason } => {
                 write!(f, "invalid {name}: {reason}")
             }

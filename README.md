@@ -38,12 +38,14 @@ when uploading initial data requires it).
 caller's buffer slices and records every dispatch; nothing is submitted.
 Input and output are passed as `TypedBufferSlice` values, which record the
 element type (`num_complex::Complex<T>`) and a three-dimensional shape; scratch
-is a raw `wgpu::BufferSlice`.
+is one or more raw `wgpu::BufferSlice`s.
 
 Processor conventions:
 
 - **Inputs are never mutated**, so one input can feed multiple processors.
-- **Scratch is dead after a run** and may be shared with other processors.
+- **Scratch is dead after a run** and may be shared with other processors. A
+  processor may require multiple distinct scratch buffers; its
+  `scratch_size` method describes the size of each one.
 - **Run-to-run state** lives in buffers owned by the processor, not in the
   `encode` signature.
 - **Scratch size** is exposed as a function of the input size
@@ -171,7 +173,7 @@ Buffer contract for `n` input rows (`n` even; all slices must not alias):
 |---------|-------|-------|
 | input   | `[n, input_width, 1]` | `STORAGE` |
 | output  | `[output_chunks(n), M, 1]` | `COPY_DST` (assembled by buffer copies) |
-| scratch | raw, `Channelizer::scratch_size(n)` | `STORAGE | COPY_SRC` |
+| scratch | two distinct buffers, each `Channelizer::scratch_size(n)` | `STORAGE | COPY_SRC` |
 
 ## Example
 
