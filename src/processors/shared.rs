@@ -13,8 +13,9 @@ use wgpu::util::DeviceExt;
 use crate::error::{Error, Result};
 use crate::fft::{FftPlan, FftStage};
 use crate::kernels::{
-    IoFusion, PLAIN_LOAD, PLAIN_LOAD_FN, PLAIN_STORE, PLAIN_STORE_FN, SRC_TYPE_F32, SRC_TYPE_I8,
-    StageOptions, StateUpdateOptions, render_plain_stage, render_stage, render_state_update,
+    CMUL_WGSL, IoFusion, PLAIN_LOAD, PLAIN_LOAD_FN, PLAIN_STORE, PLAIN_STORE_FN, SRC_TYPE_F32,
+    SRC_TYPE_I8, StageOptions, StateUpdateOptions, render_plain_stage, render_stage,
+    render_state_update,
 };
 use crate::slice::TypedElement;
 
@@ -506,7 +507,69 @@ pub(crate) fn build_plain_stage_pipelines(
         .collect()
 }
 
-/// Render the WGSL that persists the last half-chunk for the next call.
+/// WGSL for the pointwise conjugate multiply of a Bluestein convolution.
+///
+/// Bindings are `[spectrum, kernel, result]`, all complex `vec2<f32>` arrays;
+/// the kernel is shared by the complex and real channelizers.
+pub(crate) fn bluestein_multiply_shader(padded: u32, workgroup_size: u32) -> String {
+    format!(
+        r#"
+@group(0) @binding(0) var<storage, read> spectrum: array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read> kernel: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read_write> result: array<vec2<f32>>;
+
+const PADDED: u32 = {padded}u;
+
+{cmul}
+
+@compute @workgroup_size({workgroup_size}, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let index = gid.x;
+    let row = gid.y;
+    if (index >= PADDED) {{ return; }}
+
+    let position = row * PADDED + index;
+    let product = cmul(spectrum[position], kernel[index]);
+    result[position] = vec2<f32>(product.x, -product.y);
+}}
+"#,
+        padded = padded,
+        cmul = CMUL_WGSL,
+        workgroup_size = workgroup_size,
+    )
+}
+
+/// Render the kernel that copies the second half of the last real input chunk
+/// into the real overlap-state buffer.
+///
+/// The source binding is the caller's real input slice and the state binding is
+/// the processor's persistent buffer. `frame_size` is the full real frame
+/// length, so the half-chunk is `frame_size / 2` samples.
+pub(crate) fn real_state_shader(frame_size: u32, workgroup_size: u32) -> String {
+    let half = frame_size / 2;
+    format!(
+        r#"
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> state: array<f32>;
+
+const HALF: u32 = {half}u;
+
+@compute @workgroup_size({workgroup_size}, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let total = arrayLength(&src);
+    if (total < HALF) {{ return; }}
+    let start = total - HALF;
+    let index = gid.x;
+    if (index >= HALF) {{ return; }}
+    state[index] = src[start + index];
+}}
+"#,
+        half = half,
+        workgroup_size = workgroup_size,
+    )
+}
+
+/// Render the kernel that copies the second half-chunk for the complex STFT.
 pub(crate) fn state_shader(chunk_size: u32, workgroup_size: u32, input: InputKind) -> String {
     render_state_update(&StateUpdateOptions {
         chunk_size,

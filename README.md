@@ -176,6 +176,44 @@ Buffer contract for `n` input rows (`n` even; all slices must not alias):
 | output  | `[output_chunks(n), M, 1]` | `COPY_DST` (assembled by buffer copies) |
 | scratch | two distinct buffers, each `Channelizer::scratch_size(n)` | `STORAGE | COPY_SRC` |
 
+### Real STFT — `RealStft`
+
+Real-input counterpart of `Stft<f32>`. It takes real `f32` samples and produces
+complex `f32` spectra with the same 50%-overlap framing, periodic Hann window,
+DC-centered bin layout, and `1 / chunk_size` scaling, so it is interchangeable
+with `Stft::<f32>` on real data.
+
+Each length-`N` frame is transformed with a length-`N / 2` complex FFT: even
+and odd windowed samples are packed into one complex sample, transformed, and
+expanded by a post-processing pass. The conjugate-symmetric second half of the
+spectrum is filled by symmetry, so full `N`-bin output comes from half-length
+FFT work. `chunk_size` must be a power of two and at least 4.
+
+| buffer  | shape | bytes |
+|---------|-------|-------|
+| input   | `[n, chunk_size, 1]` real `f32` | `n * chunk_size * 4` |
+| output  | `[2 * n, chunk_size, 1]` complex `f32` | `2 * n * chunk_size * 8` |
+| scratch | raw | `RealStft::scratch_size(n)` (one packed half-spectrum per frame) |
+
+### Real channelizer — `RealChannelizer`
+
+Complex-to-real counterpart of `Channelizer`. Construction parameters, bin
+selection, DC-shift removal, padding, overlap-add, and output repacking are
+identical; only the inverse transform changes. The length-`K` spectrum is
+turned into `K` real samples with a length-`K / 2` complex inverse FFT.
+
+The output is the real part of the unnormalized inverse DFT of the natural
+spectrum, which for a Hermitian input (a real-signal STFT with a DC-centered
+selection) is the exact real inverse. Non-Hermitian input has its conjugate
+component discarded. `K = L + N + R` must be even and at least 4, and the
+number of input rows per call must be even.
+
+| buffer  | shape | usage |
+|---------|-------|-------|
+| input   | `[n, input_width, 1]` | `STORAGE` |
+| output  | `[output_chunks(n), M, 1]` real `f32` | `COPY_DST` (assembled by buffer copies) |
+| scratch | two distinct buffers, each `RealChannelizer::scratch_size(n)` | `STORAGE | COPY_SRC` |
+
 ### Row power sum — `RowPowerSum`
 
 Collapses a two-dimensional block of complex `f32` samples to one real value

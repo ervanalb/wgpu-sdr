@@ -46,13 +46,18 @@
 //! Run-to-run state (such as the STFT overlap history) lives in a buffer owned
 //! by the processor and is not part of the `encode` signature.
 //!
-//! Five processors are included. [`Stft`], [`ReassignedSpectrogram`], and
-//! [`Channelizer`] share FFT stage rendering, input readers, and GPU plumbing.
-//! The reassigned variant computes two extra FFTs and emits
-//! `[power, time adjustment, frequency adjustment]` cells; the channelizer
-//! selects a bin range, inverse-transforms it with an arbitrary-length
-//! Bluestein FFT, overlap-adds the rows, and repacks the result into fixed-size
-//! output chunks.
+//! Seven processors are included. The complex [`Stft`],
+//! [`ReassignedSpectrogram`], and [`Channelizer`] share FFT stage rendering,
+//! input readers, and GPU plumbing. The reassigned variant computes two extra
+//! FFTs and emits `[power, time adjustment, frequency adjustment]` cells; the
+//! channelizer selects a bin range, inverse-transforms it with an
+//! arbitrary-length Bluestein FFT, overlap-adds the rows, and repacks the
+//! result into fixed-size output chunks.
+//!
+//! [`RealStft`] and [`RealChannelizer`] are the real-signal counterparts: the
+//! former turns real samples into complex spectra and the latter turns complex
+//! spectra back into real samples, both with half-length complex transforms
+//! while keeping the complex processors' framing, bin layout, and parameters.
 //!
 //! Two simple, FFT-free processors round out the set: [`RowPowerSum`] reduces
 //! each row of a complex block to its total power, and [`FmDemodulator`] turns
@@ -118,6 +123,7 @@ pub mod slice;
 pub use error::{Error, Result};
 pub use num_complex::Complex;
 pub use processors::{
-    Channelizer, FmDemodulator, ReassignedBin, ReassignedSpectrogram, RowPowerSum, Stft,
+    Channelizer, FmDemodulator, RealChannelizer, RealStft, ReassignedBin, ReassignedSpectrogram,
+    RowPowerSum, Stft,
 };
 pub use slice::{TypedBufferSlice, TypedElement};

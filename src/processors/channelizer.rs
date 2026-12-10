@@ -330,7 +330,7 @@ impl Channelizer {
         let multiply_pipeline = shared::create_pipeline(
             device,
             &multiply_pl,
-            &multiply_shader(padded_fft_length),
+            &shared::bluestein_multiply_shader(padded_fft_length, WORKGROUP_SIZE),
             "wgpu-sdr channelizer multiply",
         );
         let postprocess_pipeline = shared::create_pipeline(
@@ -900,35 +900,6 @@ fn main(
     )
 }
 
-/// WGSL for the pointwise conjugate multiply in Bluestein's convolution.
-fn multiply_shader(padded: u32) -> String {
-    format!(
-        r#"
-@group(0) @binding(0) var<storage, read> spectrum: array<vec2<f32>>;
-@group(0) @binding(1) var<storage, read> kernel: array<vec2<f32>>;
-@group(0) @binding(2) var<storage, read_write> result: array<vec2<f32>>;
-
-const PADDED: u32 = {padded}u;
-
-{cmul}
-
-@compute @workgroup_size({workgroup_size}, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let index = gid.x;
-    let row = gid.y;
-    if (index >= PADDED) {{ return; }}
-
-    let position = row * PADDED + index;
-    let product = cmul(spectrum[position], kernel[index]);
-    result[position] = vec2<f32>(product.x, -product.y);
-}}
-"#,
-        padded = padded,
-        cmul = CMUL_WGSL,
-        workgroup_size = WORKGROUP_SIZE,
-    )
-}
-
 /// WGSL for the post-chirp and extraction of the `K` time samples.
 fn postprocess_shader(k: u32, padded: u32) -> String {
     format!(
@@ -1058,7 +1029,7 @@ mod tests {
             let left = half / 2;
             let n_bins = 1;
             validate(&prepare_shader(k as u32, padded, left, n_bins, 3));
-            validate(&multiply_shader(padded));
+            validate(&shared::bluestein_multiply_shader(padded, WORKGROUP_SIZE));
             validate(&postprocess_shader(k as u32, padded));
             validate(&overlap_shader(k as u32));
 
