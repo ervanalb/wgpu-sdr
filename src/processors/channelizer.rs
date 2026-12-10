@@ -129,9 +129,15 @@ pub struct Channelizer {
     /// Ping-pong overlap state chunks `(s, d)`: the first pair reads the
     /// active buffer while the last pair writes the other one.
     overlap: [wgpu::Buffer; 2],
+    /// Index of the active buffer in the overlap-state ping-pong pair.
     overlap_active: Cell<usize>,
     /// Output remainder of fewer than `M` samples.
     remainder: wgpu::Buffer,
+    /// Number of valid samples in `remainder`.
+    ///
+    /// `encode` takes `&self`, so this CPU-side count uses interior mutability
+    /// and is updated after each call; `output_chunks` reads it to report
+    /// exact output sizes.
     carry_len: Cell<u32>,
 
     buffer_alignment: u64,
@@ -388,7 +394,8 @@ impl Channelizer {
     ///
     /// `input_rows` must be even. Every pair of rows produces one
     /// `K`-sample chunk, so `M == K` yields exactly `input_rows / 2` output
-    /// rows. Accounts for the persistent remainder from earlier calls.
+    /// rows. Accounts for the persistent remainder from earlier calls, which
+    /// `encode` updates; query this immediately before `encode`.
     pub fn output_chunks(&self, input_rows: u64) -> u64 {
         let produced = (input_rows / 2).saturating_mul(u64::from(self.length));
         let total = u64::from(self.carry_len.get()).saturating_add(produced);
