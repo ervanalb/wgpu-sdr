@@ -1,20 +1,17 @@
 //! Real-input short-time Fourier transform processor.
 //!
-//! [`RealStft`] is the real-input counterpart of [`Stft`](super::Stft): it
-//! takes a stream of real `f32` samples, applies the same 50%-overlap framing,
-//! periodic Hann window, and `1 / chunk_size` scaling, and emits the
-//! **one-sided** complex spectrum of each frame. The output is not
-//! DC-centered: bin `k` in `0..=N / 2` is stored at index `k`, so DC is at
-//! index `0` and the Nyquist bin is last.
+//! [`RealStft`] takes a stream of real `f32` samples, applies 50%-overlap
+//! framing, a periodic Hann window, and `1 / chunk_size` scaling, and emits the
+//! one-sided complex spectrum of each frame. Bin `k` in `0..=N / 2` is stored
+//! at index `k`, so DC is at index `0` and the Nyquist bin is last.
 //!
 //! # Real transform
 //!
 //! Each length-`N` real frame is transformed with a length-`N / 2` complex FFT:
 //! even and odd windowed samples are packed into one complex sample
 //! `x[2i] + i x[2i+1]`, transformed, and expanded by a post-processing pass
-//! using the standard two-real-sequences decomposition. Only the `N / 2 + 1`
-//! non-redundant bins are written, so output is half the size of a full
-//! complex spectrum and no conjugate half is computed.
+//! using the standard two-real-sequences decomposition. The post-processing
+//! pass writes the `N / 2 + 1` non-redundant bins.
 //!
 //! `chunk_size` must be a power of two and at least 4.
 //!
@@ -160,7 +157,7 @@ impl RealStft {
                     workgroups: stage.groups(transform_size).div_ceil(WORKGROUP_SIZE),
                     // The last stage must leave the packed half-spectrum in
                     // scratch, because the post-processing pass reads it from
-                    // there and writes the full spectrum to the output.
+                    // there and writes the one-sided spectrum to the output.
                     dest_is_scratch: (stage_count - 1 - index) % 2 == 0,
                 }
             })
@@ -359,17 +356,23 @@ impl RealStft {
             input_bytes,
             stage_bytes,
         );
-        let postprocess = self.create_bind_group(
+        let postprocess = shared::create_bind_group(
             device,
+            &self.simple_layout,
             "wgpu-sdr real stft postprocess",
-            shared::bind_slice(&scratch, stage_bytes),
-            wgpu::BindingResource::Buffer(shared::bind_slice(&output, required_output)),
+            &[
+                wgpu::BindingResource::Buffer(shared::bind_slice(&scratch, stage_bytes)),
+                wgpu::BindingResource::Buffer(shared::bind_slice(&output, required_output)),
+            ],
         );
-        let state_bind_group = self.create_bind_group(
+        let state_bind_group = shared::create_bind_group(
             device,
+            &self.simple_layout,
             "wgpu-sdr real stft state",
-            shared::bind_slice(&input, input_bytes),
-            self.state.as_entire_binding(),
+            &[
+                wgpu::BindingResource::Buffer(shared::bind_slice(&input, input_bytes)),
+                self.state.as_entire_binding(),
+            ],
         );
 
         {
@@ -419,59 +422,21 @@ impl RealStft {
             } else {
                 shared::bind_slice(output, stage_size)
             };
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("wgpu-sdr real stft bind group"),
-                layout: &self.stage_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(source.clone()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Buffer(destination.clone()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.twiddles.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.window.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: self.state.as_entire_binding(),
-                    },
+            bind_groups.push(shared::create_bind_group(
+                device,
+                &self.stage_layout,
+                "wgpu-sdr real stft bind group",
+                &[
+                    wgpu::BindingResource::Buffer(source.clone()),
+                    wgpu::BindingResource::Buffer(destination.clone()),
+                    self.twiddles.as_entire_binding(),
+                    self.window.as_entire_binding(),
+                    self.state.as_entire_binding(),
                 ],
-            });
-            bind_groups.push(bind_group);
+            ));
             source = destination;
         }
         bind_groups
-    }
-
-    fn create_bind_group(
-        &self,
-        device: &wgpu::Device,
-        label: &str,
-        source: wgpu::BufferBinding<'_>,
-        destination: wgpu::BindingResource<'_>,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout: &self.simple_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(source),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: destination,
-                },
-            ],
-        })
     }
 
     fn check_bindable(

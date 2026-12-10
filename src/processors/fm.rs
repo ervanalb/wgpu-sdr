@@ -260,38 +260,25 @@ impl FmDemodulator {
         let active = self.active;
         let next = 1 - active;
 
-        let demod = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wgpu-sdr fm demod bind group"),
-            layout: &self.demod_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(input_binding.clone()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.state[active].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(output_binding),
-                },
+        let demod = shared::create_bind_group(
+            device,
+            &self.demod_layout,
+            "wgpu-sdr fm demod bind group",
+            &[
+                wgpu::BindingResource::Buffer(input_binding.clone()),
+                self.state[active].as_entire_binding(),
+                wgpu::BindingResource::Buffer(output_binding),
             ],
-        });
-        let state_update = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wgpu-sdr fm state bind group"),
-            layout: &self.state_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(input_binding),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.state[next].as_entire_binding(),
-                },
+        );
+        let state_update = shared::create_bind_group(
+            device,
+            &self.state_layout,
+            "wgpu-sdr fm state bind group",
+            &[
+                wgpu::BindingResource::Buffer(input_binding),
+                self.state[next].as_entire_binding(),
             ],
-        });
+        );
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -387,9 +374,6 @@ const STATE_SHADER: &str = r#"
 @compute @workgroup_size(1, 1, 1)
 fn main() {
     let total = arrayLength(&input);
-    if (total == 0u) {
-        return;
-    }
     let last = input[total - 1u];
     state[0] = atan2(last.y, last.x);
 }

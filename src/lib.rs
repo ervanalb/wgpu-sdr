@@ -47,16 +47,16 @@
 //! by the processor and is not part of the `encode` signature.
 //!
 //! Seven processors are included. The complex [`Stft`],
-//! [`ReassignedSpectrogram`], and [`Channelizer`] share FFT stage rendering,
+//! [`ReassignedSpectrogram`], and [`Istft`] share FFT stage rendering,
 //! input readers, and GPU plumbing. The reassigned variant computes two extra
 //! FFTs and emits `[power, time adjustment, frequency adjustment]` cells; the
-//! channelizer selects a bin range, inverse-transforms it with an
+//! inverse STFT selects a bin range, inverse-transforms it with an
 //! arbitrary-length Bluestein FFT, overlap-adds the rows, and repacks the
 //! result into fixed-size output chunks; it can also apply an optional
 //! construction-time frequency shift and an optional cubic resampling rate
 //! while producing the output.
 //!
-//! [`RealStft`] and [`RealChannelizer`] are the real-signal counterparts: the
+//! [`RealStft`] and [`RealIstft`] are the real-signal counterparts: the
 //! former turns real samples into natural-order, one-sided complex spectra and
 //! the latter turns one-sided spectra back into real samples, both with
 //! half-length complex transforms while keeping the complex processors'
@@ -126,7 +126,7 @@ pub mod slice;
 pub use error::{Error, Result};
 pub use num_complex::Complex;
 pub use processors::{
-    Channelizer, FmDemodulator, RealChannelizer, RealStft, ReassignedBin, ReassignedSpectrogram,
-    RowPowerSum, Stft,
+    FmDemodulator, Istft, RealIstft, RealStft, ReassignedBin, ReassignedSpectrogram, RowPowerSum,
+    Stft,
 };
 pub use slice::{TypedBufferSlice, TypedElement};

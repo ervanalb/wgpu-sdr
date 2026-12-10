@@ -239,14 +239,14 @@ pub(crate) fn split_dispatch(workgroups: u64, maximum: u32) -> Result<(u32, u32)
 /// A cubic window at a position `t` reads samples `floor(t) - 1` through
 /// `floor(t) + 2`. The first output after a call boundary can be as early as
 /// `t = -2` relative to the new stream, so indices down to `-3` are needed.
-pub(crate) const RESAMPLE_HISTORY: u32 = 3;
+const RESAMPLE_HISTORY: u32 = 3;
 
 /// Per-call parameters for the cubic resampler.
 ///
 /// The layout matches the WGSL `Params` struct in [`resample_shader`].
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub(crate) struct ResampleParams {
+struct ResampleParams {
     /// Starting phasor, `exp(j * phase)` of the frequency shift.
     pub(crate) phasor: [f32; 2],
     /// Position of the first output relative to the first new input sample.
@@ -255,12 +255,10 @@ pub(crate) struct ResampleParams {
     pub(crate) count: u32,
     /// Number of new input samples available this call.
     pub(crate) length: u32,
-    /// Padding to the WGSL struct's 8-byte alignment.
-    pub(crate) pad: u32,
 }
 
 /// Validate a rate factor.
-pub(crate) fn validate_rate(rate: f64) -> Result<()> {
+fn validate_rate(rate: f64) -> Result<()> {
     if !rate.is_finite() || rate <= 0.0 || rate >= f64::from(i32::MAX) {
         return Err(Error::InvalidParameter {
             name: "rate",
@@ -275,7 +273,7 @@ pub(crate) fn validate_rate(rate: f64) -> Result<()> {
 /// `phase` is the position, in input samples, of the next output relative to
 /// the first new input sample. Positions are emitted while `t < length - 2`, so
 /// the four-point cubic window stays inside the available input.
-pub(crate) fn resampled_count(length: u64, rate: f64, phase: f64) -> u64 {
+fn resampled_count(length: u64, rate: f64, phase: f64) -> u64 {
     let limit = length as f64 - 2.0;
     if phase >= limit {
         0
@@ -285,7 +283,7 @@ pub(crate) fn resampled_count(length: u64, rate: f64, phase: f64) -> u64 {
 }
 
 /// Conservative upper bound on [`resampled_count`] over all phases.
-pub(crate) fn max_resampled_count(length: u64, rate: f64) -> u64 {
+fn max_resampled_count(length: u64, rate: f64) -> u64 {
     if length == 0 {
         0
     } else {
@@ -326,7 +324,7 @@ fn ramp_phasor(m: u32) -> vec2<f32> {{
 }}"#,
                 cmul = CMUL_WGSL,
             ),
-            "return cmul(stream[g], cmul(params.phasor, ramp_phasor(g)));",
+            "return cmul(stream[g], cmul(vec2<f32>(params.phasor_re, params.phasor_im), ramp_phasor(g)));",
         )
     } else {
         (String::new(), "return stream[g];")
@@ -335,11 +333,11 @@ fn ramp_phasor(m: u32) -> vec2<f32> {{
     format!(
         r#"
 struct Params {{
-    phasor: vec2<f32>,
+    phasor_re: f32,
+    phasor_im: f32,
     phi: f32,
     count: u32,
     length: u32,
-    pad: u32,
 }};
 
 @group(0) @binding(0) var<storage, read> stream: array<{sample}>;
@@ -380,11 +378,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let m = gid.x;
 
     if (m < params.count) {{
-        // Position = phi + m * rate, split into an exact integer part and a
-        // fractional part without accumulating an f32 phase.
-        // Position = phi + m * rate. Chunks are small enough that plain f32
-        // arithmetic is sufficient; an index that rounds across a knot lands
-        // on a nearly identical cubic value because the spline is continuous.
+        // Position of this output in the stream.
         let position = params.phi + f32(m) * RATE;
         let floor_position = floor(position);
         let fraction = position - floor_position;
@@ -423,6 +417,302 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         shift_tap = shift_tap,
         workgroup_size = workgroup_size,
     )
+}
+
+/// Create a bind group whose bindings are numbered `0..` from `resources`.
+pub(crate) fn create_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    label: &str,
+    resources: &[wgpu::BindingResource<'_>],
+) -> wgpu::BindGroup {
+    let entries: Vec<wgpu::BindGroupEntry<'_>> = resources
+        .iter()
+        .enumerate()
+        .map(|(binding, resource)| wgpu::BindGroupEntry {
+            binding: binding as u32,
+            resource: resource.clone(),
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &entries,
+    })
+}
+
+/// Copy `bytes` between buffers, skipping empty copies.
+pub(crate) fn copy_bytes(
+    encoder: &mut wgpu::CommandEncoder,
+    source: &wgpu::Buffer,
+    source_offset: u64,
+    destination: &wgpu::Buffer,
+    destination_offset: u64,
+    bytes: u64,
+) {
+    if bytes == 0 {
+        return;
+    }
+    debug_assert_eq!(source_offset % 4, 0);
+    debug_assert_eq!(destination_offset % 4, 0);
+    debug_assert_eq!(bytes % 4, 0);
+    encoder.copy_buffer_to_buffer(
+        source,
+        source_offset,
+        destination,
+        destination_offset,
+        bytes,
+    );
+}
+
+/// Repack a produced stream into fixed-size output rows.
+///
+/// The old remainder is prepended to the stream; full rows are written to the
+/// output, and the trailing partial row replaces the remainder. Returns the new
+/// remainder length in samples.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn repack_stream(
+    encoder: &mut wgpu::CommandEncoder,
+    source: &wgpu::Buffer,
+    source_offset: u64,
+    element_bytes: u64,
+    remainder: &wgpu::Buffer,
+    output: &wgpu::Buffer,
+    output_offset: u64,
+    carried: u64,
+    produced: u64,
+    output_chunk: u64,
+) -> u32 {
+    let total = carried + produced;
+    let split = (total / output_chunk) * output_chunk;
+    let remainder_len = total - split;
+
+    if split == 0 {
+        copy_bytes(
+            encoder,
+            source,
+            source_offset,
+            remainder,
+            carried * element_bytes,
+            produced * element_bytes,
+        );
+    } else {
+        copy_bytes(
+            encoder,
+            remainder,
+            0,
+            output,
+            output_offset,
+            carried * element_bytes,
+        );
+        let into_output = split - carried;
+        copy_bytes(
+            encoder,
+            source,
+            source_offset,
+            output,
+            output_offset + carried * element_bytes,
+            into_output * element_bytes,
+        );
+        copy_bytes(
+            encoder,
+            source,
+            source_offset + into_output * element_bytes,
+            remainder,
+            0,
+            (produced - into_output) * element_bytes,
+        );
+    }
+
+    remainder_len as u32
+}
+
+/// Dispatch every stage of a two-buffer FFT chain starting in `start`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_fft_chain(
+    pass: &mut wgpu::ComputePass<'_>,
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    twiddles: &wgpu::Buffer,
+    stages: &[StagePipeline],
+    buffers: &[wgpu::BufferBinding<'_>; 2],
+    start: usize,
+    rows: u32,
+) {
+    let mut source = start;
+    for stage in stages {
+        let destination = 1 - source;
+        let bind_group = create_bind_group(
+            device,
+            layout,
+            "wgpu-sdr fft stage",
+            &[
+                wgpu::BindingResource::Buffer(buffers[source].clone()),
+                wgpu::BindingResource::Buffer(buffers[destination].clone()),
+                twiddles.as_entire_binding(),
+            ],
+        );
+        pass.set_pipeline(&stage.pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(stage.workgroups, rows, 1);
+        source = destination;
+    }
+}
+
+/// Cubic resampler shared by the inverse-STFT processors.
+#[derive(Debug)]
+pub(crate) struct Resampler {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    /// Ping-pong history of the last [`RESAMPLE_HISTORY`] stream samples.
+    history: [wgpu::Buffer; 2],
+    active: usize,
+    /// Position of the next output, in input samples, relative to the next
+    /// call's first new sample.
+    phase: f64,
+    /// Output period in input samples.
+    rate: f64,
+}
+
+impl Resampler {
+    /// Build a resampler, or `None` when `rate == 1`.
+    ///
+    /// `complex` selects `vec2<f32>` samples; `shifted` compiles in the
+    /// frequency-shift multiply.
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        complex: bool,
+        shifted: bool,
+        rate: f64,
+        shift_step: u32,
+        shift_residual: f32,
+    ) -> Result<Option<Self>> {
+        if rate == 1.0 {
+            return Ok(None);
+        }
+        validate_rate(rate)?;
+
+        let sample_bytes = if complex { COMPLEX_F32_BYTES } else { 4 };
+        let history_bytes = u64::from(RESAMPLE_HISTORY) * sample_bytes;
+        let history = std::array::from_fn(|index| {
+            storage_buffer(
+                device,
+                &format!("wgpu-sdr resampler history {index}"),
+                &vec![0u8; history_bytes as usize],
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
+        });
+        let read = wgpu::BufferBindingType::Storage { read_only: true };
+        let write = wgpu::BufferBindingType::Storage { read_only: false };
+        let layout = create_bind_group_layout(
+            device,
+            "wgpu-sdr resampler bind group layout",
+            &[read, read, write, write, read],
+        );
+        let pipeline_layout =
+            create_pipeline_layout(device, "wgpu-sdr resampler pipeline layout", &layout);
+        let pipeline = create_pipeline(
+            device,
+            &pipeline_layout,
+            &resample_shader(
+                complex,
+                shifted,
+                rate as f32,
+                shift_step,
+                shift_residual,
+                WORKGROUP_SIZE,
+            ),
+            "wgpu-sdr resampler",
+        );
+
+        Ok(Some(Self {
+            layout,
+            pipeline,
+            history,
+            active: 0,
+            phase: 0.0,
+            rate,
+        }))
+    }
+
+    /// Output samples produced from `length` input samples at the current
+    /// phase.
+    pub(crate) fn resampled_len(&self, length: u64) -> u64 {
+        resampled_count(length, self.rate, self.phase)
+    }
+
+    /// Conservative upper bound on [`Self::resampled_len`].
+    pub(crate) fn max_resampled_len(&self, length: u64) -> u64 {
+        max_resampled_count(length, self.rate)
+    }
+
+    /// Build this call's parameter buffer.
+    pub(crate) fn params_buffer(
+        &self,
+        device: &wgpu::Device,
+        length: u32,
+        count: u32,
+        phasor: [f32; 2],
+    ) -> wgpu::Buffer {
+        let params = ResampleParams {
+            phasor,
+            phi: self.phase as f32,
+            count,
+            length,
+        };
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("wgpu-sdr resampler params"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+    }
+
+    /// Bind the resampler's inputs for one call.
+    pub(crate) fn bind_group(
+        &self,
+        device: &wgpu::Device,
+        stream: wgpu::BufferBinding<'_>,
+        resampled: wgpu::BufferBinding<'_>,
+        params: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        create_bind_group(
+            device,
+            &self.layout,
+            "wgpu-sdr resampler",
+            &[
+                wgpu::BindingResource::Buffer(stream),
+                self.history[self.active].as_entire_binding(),
+                self.history[1 - self.active].as_entire_binding(),
+                wgpu::BindingResource::Buffer(resampled),
+                params.as_entire_binding(),
+            ],
+        )
+    }
+
+    /// Workgroups needed for `count` outputs; at least one, so the history is
+    /// always saved.
+    pub(crate) fn workgroups(count: u32) -> u32 {
+        u64::from(count).div_ceil(u64::from(WORKGROUP_SIZE)).max(1) as u32
+    }
+
+    /// Advance the phase past `count` outputs and swap the history buffers.
+    pub(crate) fn advance(&mut self, count: u64, length: u64) {
+        self.phase += count as f64 * self.rate - length as f64;
+        self.active = 1 - self.active;
+    }
+
+    /// Reset the phase and history.
+    pub(crate) fn reset(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.clear_buffer(&self.history[0], 0, None);
+        encoder.clear_buffer(&self.history[1], 0, None);
+        self.active = 0;
+        self.phase = 0.0;
+    }
+
+    /// The shared compute pipeline.
+    pub(crate) fn pipeline(&self) -> &wgpu::ComputePipeline {
+        &self.pipeline
+    }
 }
 
 /// Create a buffer initialized from raw bytes.
@@ -701,7 +991,7 @@ pub(crate) fn build_plain_stage_pipelines(
 /// WGSL for the pointwise conjugate multiply of a Bluestein convolution.
 ///
 /// Bindings are `[spectrum, kernel, result]`, all complex `vec2<f32>` arrays;
-/// the kernel is shared by the complex and real channelizers.
+/// the kernel is shared by [`super::Istft`] and [`super::RealIstft`].
 pub(crate) fn bluestein_multiply_shader(padded: u32, workgroup_size: u32) -> String {
     format!(
         r#"

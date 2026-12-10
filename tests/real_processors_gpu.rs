@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use wgpu_sdr::{Complex, Error, RealChannelizer, RealStft, TypedBufferSlice};
+use wgpu_sdr::{Complex, Error, RealIstft, RealStft, TypedBufferSlice};
 
 fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
     let gpu = gpu();
@@ -210,10 +210,10 @@ fn real_stft_reset_state_starts_a_new_stream() {
     assert_matches_stft(&actual, &reference, chunk, chunks);
 }
 
-fn run_real_channelizer(
+fn run_real_istft(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &mut RealChannelizer,
+    processor: &mut RealIstft,
     spectra: &[f32],
     width: usize,
     rows: usize,
@@ -230,7 +230,7 @@ fn run_real_channelizer(
     let scratch1 = storage_buffer(device, scratch_size, "scratch1");
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("real channelizer"),
+        label: Some("real istft"),
     });
     processor
         .encode(
@@ -256,13 +256,13 @@ fn run_real_channelizer(
     bytemuck::cast_slice::<u8, f32>(&raw[..output_size as usize]).to_vec()
 }
 
-/// Host reference for the one-sided real channelizer.
+/// Host reference for the one-sided real istft.
 ///
 /// `spectra` holds `rows * width` complex one-sided bins. `carry` and `overlap`
 /// are the real persistent state from earlier calls (`overlap` has `K`
 /// entries). Returns the output rows, the new remainder, and the new overlap.
 #[allow(clippy::too_many_arguments)]
-fn reference_real_channelizer(
+fn reference_real_istft(
     spectra: &[Complex<f64>],
     input_width: usize,
     start_bin: usize,
@@ -350,7 +350,7 @@ fn zeros(count: usize) -> Vec<f64> {
 }
 
 #[test]
-fn real_channelizer_matches_host_reference() {
+fn real_istft_matches_host_reference() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -370,12 +370,12 @@ fn real_channelizer_matches_host_reference() {
     for (width, start, n_bins, left, right, output_chunk, rows) in configs {
         let samples = f32_samples(rows * width * 2);
         let mut processor =
-            RealChannelizer::new(&device, start, n_bins, left, right, output_chunk, 1.0).unwrap();
-        let actual = run_real_channelizer(&device, &queue, &mut processor, &samples, width, rows);
+            RealIstft::new(&device, start, n_bins, left, right, output_chunk, 1.0).unwrap();
+        let actual = run_real_istft(&device, &queue, &mut processor, &samples, width, rows);
 
         let one_sided = left + n_bins + right;
         let k = 2 * (one_sided - 1);
-        let (expected, _, _) = reference_real_channelizer(
+        let (expected, _, _) = reference_real_istft(
             &complex_f64(&samples),
             width,
             start,
@@ -395,7 +395,7 @@ fn real_channelizer_matches_host_reference() {
 }
 
 #[test]
-fn real_channelizer_preserves_state_across_calls() {
+fn real_istft_preserves_state_across_calls() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -409,7 +409,7 @@ fn real_channelizer_preserves_state_across_calls() {
     let samples = f32_samples(rows * width * 2);
     let spectra = complex_f64(&samples);
     let mut processor =
-        RealChannelizer::new(&device, start, n_bins, left, right, output_chunk, 1.0).unwrap();
+        RealIstft::new(&device, start, n_bins, left, right, output_chunk, 1.0).unwrap();
 
     let mut carry: Vec<f64> = Vec::new();
     let mut overlap = zeros(k);
@@ -418,9 +418,8 @@ fn real_channelizer_preserves_state_across_calls() {
 
     for (part_index, &part) in parts.iter().enumerate() {
         let call_samples = &samples[offset * width * 2..(offset + part) * width * 2];
-        let actual =
-            run_real_channelizer(&device, &queue, &mut processor, call_samples, width, part);
-        let (expected, new_carry, new_overlap) = reference_real_channelizer(
+        let actual = run_real_istft(&device, &queue, &mut processor, call_samples, width, part);
+        let (expected, new_carry, new_overlap) = reference_real_istft(
             &spectra[offset * width..(offset + part) * width],
             width,
             start,
@@ -438,7 +437,7 @@ fn real_channelizer_preserves_state_across_calls() {
         offset += part;
     }
 
-    let (whole, _, _) = reference_real_channelizer(
+    let (whole, _, _) = reference_real_istft(
         &spectra,
         width,
         start,
@@ -453,7 +452,7 @@ fn real_channelizer_preserves_state_across_calls() {
 }
 
 #[test]
-fn real_channelizer_accumulates_a_remainder_across_short_calls() {
+fn real_istft_accumulates_a_remainder_across_short_calls() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -467,7 +466,7 @@ fn real_channelizer_accumulates_a_remainder_across_short_calls() {
     let samples = f32_samples(calls * rows_per_call * width * 2);
     let spectra = complex_f64(&samples);
     let mut processor =
-        RealChannelizer::new(&device, start, n_bins, left, right, output_chunk, 1.0).unwrap();
+        RealIstft::new(&device, start, n_bins, left, right, output_chunk, 1.0).unwrap();
 
     let mut carry: Vec<f64> = Vec::new();
     let mut overlap = zeros(k);
@@ -476,7 +475,7 @@ fn real_channelizer_accumulates_a_remainder_across_short_calls() {
     for call in 0..calls {
         let offset = call * rows_per_call;
         let call_samples = &samples[offset * width * 2..(offset + rows_per_call) * width * 2];
-        let actual = run_real_channelizer(
+        let actual = run_real_istft(
             &device,
             &queue,
             &mut processor,
@@ -484,7 +483,7 @@ fn real_channelizer_accumulates_a_remainder_across_short_calls() {
             width,
             rows_per_call,
         );
-        let (expected, new_carry, new_overlap) = reference_real_channelizer(
+        let (expected, new_carry, new_overlap) = reference_real_istft(
             &spectra[offset * width..(offset + rows_per_call) * width],
             width,
             start,
@@ -502,7 +501,7 @@ fn real_channelizer_accumulates_a_remainder_across_short_calls() {
     }
 
     assert_eq!(combined.len(), output_chunk);
-    let (whole, _, _) = reference_real_channelizer(
+    let (whole, _, _) = reference_real_istft(
         &spectra,
         width,
         start,
@@ -517,7 +516,7 @@ fn real_channelizer_accumulates_a_remainder_across_short_calls() {
 }
 
 #[test]
-fn real_stft_and_channelizer_reconstruct_real_samples() {
+fn real_stft_and_istft_reconstruct_real_samples() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -528,9 +527,9 @@ fn real_stft_and_channelizer_reconstruct_real_samples() {
     // real -> one-sided spectra -> real, full band.
     let spectra = run_real_stft(&device, &queue, chunk, chunks, &samples);
     let bins = chunk / 2 + 1;
-    let mut processor = RealChannelizer::new(&device, 0, bins, 0, 0, chunk, 1.0).unwrap();
+    let mut processor = RealIstft::new(&device, 0, bins, 0, 0, chunk, 1.0).unwrap();
     let rows = 2 * chunks;
-    let output = run_real_channelizer(&device, &queue, &mut processor, &spectra, bins, rows);
+    let output = run_real_istft(&device, &queue, &mut processor, &spectra, bins, rows);
 
     // One chunk of delay: the first output chunk is the implicit silence
     // prefix, each later chunk is the previous input chunk, and the last input
@@ -555,27 +554,27 @@ fn real_stft_and_channelizer_reconstruct_real_samples() {
 }
 
 #[test]
-fn real_channelizer_validates_configuration_and_slices() {
+fn real_istft_validates_configuration_and_slices() {
     let Some((device, _queue)) = setup() else {
         return;
     };
 
     // A one-sided synthesis lattice shorter than 3 bins is rejected.
     for (left, n_bins, right) in [(0usize, 2usize, 0usize), (0, 1, 1), (1, 0, 0)] {
-        let err = RealChannelizer::new(&device, 0, n_bins, left, right, 8, 1.0).unwrap_err();
+        let err = RealIstft::new(&device, 0, n_bins, left, right, 8, 1.0).unwrap_err();
         assert!(
             matches!(err, Error::InvalidParameter { .. }),
             "l={left} n={n_bins} r={right}: unexpected error {err}"
         );
     }
     // Odd lengths are fine now that the layout is one-sided.
-    assert!(RealChannelizer::new(&device, 0, 2, 0, 1, 8, 1.0).is_ok());
+    assert!(RealIstft::new(&device, 0, 2, 0, 1, 8, 1.0).is_ok());
 
     let width = 16usize;
     let rows = 4usize;
     let (start, n_bins, left, right, output_chunk) = (10usize, 4usize, 2usize, 2usize, 8usize);
     let mut processor =
-        RealChannelizer::new(&device, start, n_bins, left, right, output_chunk, 1.0).unwrap();
+        RealIstft::new(&device, start, n_bins, left, right, output_chunk, 1.0).unwrap();
     let chunks = processor.output_chunks(rows as u64);
     let output_size = processor.output_size(rows as u64);
     let scratch_size = processor.scratch_size(rows as u64);
@@ -658,7 +657,7 @@ fn reference_real_produced(
     let mut produced = Vec::new();
     let mut offset = 0usize;
     for &part in parts {
-        let (output, carry, new_overlap) = reference_real_channelizer(
+        let (output, carry, new_overlap) = reference_real_istft(
             &spectra[offset * width..(offset + part) * width],
             width,
             start,
@@ -763,7 +762,7 @@ fn expected_real_resampled(
 }
 
 #[test]
-fn real_channelizer_resamples_the_output() {
+fn real_istft_resamples_the_output() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -782,8 +781,8 @@ fn real_channelizer_resamples_the_output() {
     for (width, start, n_bins, left, right, output_chunk, rows, rate) in configs {
         let samples = f32_samples(rows * width * 2);
         let mut processor =
-            RealChannelizer::new(&device, start, n_bins, left, right, output_chunk, rate).unwrap();
-        let actual = run_real_channelizer(&device, &queue, &mut processor, &samples, width, rows);
+            RealIstft::new(&device, start, n_bins, left, right, output_chunk, rate).unwrap();
+        let actual = run_real_istft(&device, &queue, &mut processor, &samples, width, rows);
         let expected = expected_real_resampled(
             &samples,
             width,
@@ -804,7 +803,7 @@ fn real_channelizer_resamples_the_output() {
 }
 
 #[test]
-fn real_channelizer_resample_phase_continues_across_calls() {
+fn real_istft_resample_phase_continues_across_calls() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -816,14 +815,13 @@ fn real_channelizer_resample_phase_continues_across_calls() {
 
     let samples = f32_samples(rows * width * 2);
     let mut processor =
-        RealChannelizer::new(&device, start, n_bins, left, right, output_chunk, rate).unwrap();
+        RealIstft::new(&device, start, n_bins, left, right, output_chunk, rate).unwrap();
 
     let mut combined = Vec::new();
     let mut offset = 0usize;
     for &part in &parts {
         let call_samples = &samples[offset * width * 2..(offset + part) * width * 2];
-        let actual =
-            run_real_channelizer(&device, &queue, &mut processor, call_samples, width, part);
+        let actual = run_real_istft(&device, &queue, &mut processor, call_samples, width, part);
         combined.extend_from_slice(&actual);
         offset += part;
     }
@@ -843,12 +841,12 @@ fn real_channelizer_resample_phase_continues_across_calls() {
 }
 
 #[test]
-fn real_channelizer_rejects_invalid_rates() {
+fn real_istft_rejects_invalid_rates() {
     let Some((device, _queue)) = setup() else {
         return;
     };
     for rate in [0.0f64, -1.0, f64::NAN, f64::INFINITY] {
-        let err = RealChannelizer::new(&device, 0, 3, 0, 0, 8, rate).unwrap_err();
+        let err = RealIstft::new(&device, 0, 3, 0, 0, 8, rate).unwrap_err();
         assert!(
             matches!(err, Error::InvalidParameter { name: "rate", .. }),
             "rate {rate}: unexpected error {err}"

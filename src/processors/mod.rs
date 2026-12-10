@@ -1,7 +1,7 @@
 //! High-level GPU processors.
 //!
 //! The included processors are [`Stft`], [`ReassignedSpectrogram`],
-//! [`Channelizer`], [`RealStft`], [`RealChannelizer`], [`RowPowerSum`], and
+//! [`Istft`], [`RealStft`], [`RealIstft`], [`RowPowerSum`], and
 //! [`FmDemodulator`]. They share FFT stage rendering, input readers, buffer
 //! validation, and other low-level plumbing through the private helpers in
 //! this module.
@@ -50,18 +50,18 @@
 //! device's maximum storage-buffer binding size. Shader indices are relative
 //! to the bound slice.
 
-pub mod channelizer;
 pub mod fm;
-pub mod real_channelizer;
+pub mod istft;
+pub mod real_istft;
 pub mod real_stft;
 pub mod reassigned;
 pub mod row_power;
 mod shared;
 pub mod stft;
 
-pub use channelizer::Channelizer;
 pub use fm::FmDemodulator;
-pub use real_channelizer::RealChannelizer;
+pub use istft::Istft;
+pub use real_istft::RealIstft;
 pub use real_stft::RealStft;
 pub use reassigned::{ReassignedBin, ReassignedSpectrogram};
 pub use row_power::RowPowerSum;

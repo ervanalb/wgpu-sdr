@@ -166,26 +166,15 @@ impl RowPowerSum {
 
         let (x, y) = shared::split_dispatch(rows, self.max_workgroups)?;
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wgpu-sdr row power bind group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(shared::bind_slice(
-                        &input,
-                        input_bytes,
-                    )),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(shared::bind_slice(
-                        &output,
-                        output_bytes,
-                    )),
-                },
+        let bind_group = shared::create_bind_group(
+            device,
+            &self.bind_group_layout,
+            "wgpu-sdr row power bind group",
+            &[
+                wgpu::BindingResource::Buffer(shared::bind_slice(&input, input_bytes)),
+                wgpu::BindingResource::Buffer(shared::bind_slice(&output, output_bytes)),
             ],
-        });
+        );
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("wgpu-sdr row power"),
@@ -234,9 +223,6 @@ fn main(
     @builtin(local_invocation_index) local_index: u32,
 ) {{
     let rows = arrayLength(&output);
-    if (rows == 0u) {{
-        return;
-    }}
     let width = arrayLength(&input) / rows;
     let row = workgroup.y * groups.x + workgroup.x;
     if (row >= rows) {{

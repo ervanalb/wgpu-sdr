@@ -27,7 +27,7 @@ pub enum Error {
         minimum: usize,
     },
 
-    /// The channelizer requires an even number of input rows so that the
+    /// The inverse STFT requires an even number of input rows so that the
     /// overlap-add always completes whole output chunks.
     OddRowCount {
         /// Number of rows supplied.
@@ -163,7 +163,7 @@ impl fmt::Display for Error {
             ),
             Error::OddRowCount { rows } => write!(
                 f,
-                "input has {rows} rows; the channelizer requires a multiple of two"
+                "input has {rows} rows; the inverse STFT requires a multiple of two"
             ),
             Error::ScratchBuffersAlias => {
                 write!(f, "scratch slices must refer to distinct GPU buffers")

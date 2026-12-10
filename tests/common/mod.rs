@@ -350,7 +350,7 @@ pub fn complex_f64(samples: &[f32]) -> Vec<Complex<f64>> {
         .collect()
 }
 
-/// Host-side reference channelizer.
+/// Host-side reference inverse STFT.
 ///
 /// `spectra` holds `rows * input_width` complex samples in DC-centered bin
 /// order; `rows` must be even. `carry` and `overlap` are the persistent state
@@ -358,7 +358,7 @@ pub fn complex_f64(samples: &[f32]) -> Vec<Complex<f64>> {
 /// first half followed by the previous row's second half). Returns the full
 /// output rows, the new remainder, and the new overlap.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub fn reference_channelizer(
+pub fn reference_istft(
     spectra: &[Complex<f64>],
     input_width: usize,
     start_bin: usize,
@@ -377,7 +377,7 @@ pub fn reference_channelizer(
     let rows = spectra.len() / input_width;
     assert!(
         rows.is_multiple_of(2),
-        "channelizer input rows must be even"
+        "inverse STFT input rows must be even"
     );
 
     let mut planner = FftPlanner::<f64>::new();

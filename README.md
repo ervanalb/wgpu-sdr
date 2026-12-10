@@ -130,7 +130,7 @@ processors between calls:
 | output  | `[2 * n, chunk_size, 1]` | `2 * n * chunk_size * 12` |
 | scratch | four distinct buffers, each `ReassignedSpectrogram::scratch_size(n)` |
 
-### Channelizer — `Channelizer`
+### Inverse STFT — `Istft`
 
 Converts a stream of complex spectra (typically the STFT output) back to a
 complex time-domain signal at a reduced rate. Construction parameters are the
@@ -152,12 +152,12 @@ For each input row the processor:
    the final partial row is carried into the next call.
 
 The number of input rows passed to one `encode` call must be even. The
-overlap-add state holds three logical half-chunks: the pending output first
-half (a sum of two windowed contributions) and the previous row's second half,
-stored as the two halves of one `K`-sample buffer. This delays the stream by
-one half-chunk, so each pair of rows produces one `K`-sample chunk. With
-full-band input and `M = K`, the output is delayed by exactly one chunk: the
-first chunk is zeros and the last input chunk is still pending.
+overlap-add state holds two `K / 2`-sample halves: the pending first half of the
+next output chunk (a sum of two windowed contributions) and the previous row's
+second half. This delays the stream by one half-chunk, so each pair of rows
+produces one `K`-sample chunk. With full-band input and `M = K`, the output is
+delayed by exactly one chunk: the first chunk is zeros and the last input chunk
+is still pending.
 
 If the input rows are `C`-bin STFT frames with hop `C / 2`, the output sample
 rate is `K / C` times the original, so `K < C` decimates and `K > C`
@@ -168,11 +168,10 @@ When `omega` is non-zero, the emitted stream is multiplied by
 `exp(j * omega * n)`, with `n` counting output samples across calls; this is a
 fused multiply in the overlap-add kernel. The phase of the next output sample
 is retained on the CPU as an `f64` angle: each call uploads its starting
-phasor (a few bytes) and then advances the angle by `omega * samples_produced`
-in `f64`, reduced modulo `2*pi`. The kernel counts samples from zero within the
-call and evaluates the ramp with a fixed-point cycle increment, so no `f32`
-phasor is accumulated sample by sample. There is no total stream-length limit
-and no cross-call drift. Passing `omega = 0` compiles the shift out.
+phasor and then advances the angle by `omega * samples_produced` in `f64`,
+reduced modulo `2*pi`. The kernel counts samples from zero within the call and
+evaluates the ramp with a fixed-point cycle increment. Passing `omega = 0`
+compiles the shift out.
 
 When `rate != 1`, the shifted stream is then cubic-resampled (Catmull-Rom) at
 positions `m * rate`, raising the rate for `rate < 1` and lowering it for
@@ -182,9 +181,9 @@ evaluates each position as `phi + m * rate` in `f32`, counting from zero each
 call. Passing `rate = 1` compiles this stage out.
 
 The persistent overlap-add, remainder, shift-phase, and resampling state live
-in processor-owned buffers; `Channelizer::reset_state` starts a new stream.
+in processor-owned buffers; `Istft::reset_state` starts a new stream.
 Because the remainder and resampling phase change `output_chunks`, query
-`Channelizer::output_size(rows)` (or `output_chunks(rows)`) immediately before
+`Istft::output_size(rows)` (or `output_chunks(rows)`) immediately before
 `encode`.
 
 Buffer contract for `n` input rows (`n` even; all slices must not alias):
@@ -193,21 +192,19 @@ Buffer contract for `n` input rows (`n` even; all slices must not alias):
 |---------|-------|-------|
 | input   | `[n, input_width, 1]` | `STORAGE` |
 | output  | `[output_chunks(n), M, 1]` | `COPY_DST` (assembled by buffer copies) |
-| scratch | two distinct buffers, each `Channelizer::scratch_size(n)` | `STORAGE | COPY_SRC` |
+| scratch | two distinct buffers, each `Istft::scratch_size(n)` | `STORAGE | COPY_SRC` |
 
 ### Real STFT — `RealStft`
 
-Real-input counterpart of `Stft<f32>`. It takes real `f32` samples and produces
-the **one-sided, natural-order** complex spectrum of each frame: bin `k` in
-`0..=N/2` is stored at index `k`, so DC is at index `0`, the Nyquist bin is
-last, and there is no fftshift. Framing, the periodic Hann window, overlap
-state, and `1 / chunk_size` scaling match the complex STFT.
+Transforms real `f32` samples into the one-sided, natural-order complex
+spectrum of each frame: bin `k` in `0..=N/2` is stored at index `k`, so DC is
+at index `0` and the Nyquist bin is last. Framing, the periodic Hann window,
+overlap state, and `1 / chunk_size` scaling match the complex STFT.
 
 Each length-`N` frame is transformed with a length-`N / 2` complex FFT: even
 and odd windowed samples are packed into one complex sample, transformed, and
-expanded by a post-processing pass. Only the `N / 2 + 1` non-redundant bins are
-written, so output is half the size of a full spectrum. `chunk_size` must be a
-power of two and at least 4.
+expanded by a post-processing pass that writes the `N / 2 + 1` non-redundant
+bins. `chunk_size` must be a power of two and at least 4.
 
 | buffer  | shape | bytes |
 |---------|-------|-------|
@@ -215,9 +212,9 @@ power of two and at least 4.
 | output  | `[2 * n, chunk_size / 2 + 1, 1]` complex `f32` | `2 * n * (chunk_size / 2 + 1) * 8` |
 | scratch | raw | `RealStft::scratch_size(n)` (one packed half-spectrum per frame) |
 
-### Real channelizer — `RealChannelizer`
+### Real inverse STFT — `RealIstft`
 
-Complex-to-real counterpart of `Channelizer`. It consumes one-sided,
+Complex-to-real inverse STFT. It consumes one-sided,
 natural-order spectra (such as `RealStft` output), selects a bin range, and
 overlap-adds rows into real `f32` time samples. Bins are addressed naturally
 (`0` is DC) and there is no fftshift to undo.
@@ -240,7 +237,7 @@ call boundaries.
 |---------|-------|-------|
 | input   | `[n, input_width, 1]` | `STORAGE` |
 | output  | `[output_chunks(n), M, 1]` real `f32` | `COPY_DST` (assembled by buffer copies) |
-| scratch | two distinct buffers, each `RealChannelizer::scratch_size(n)` | `STORAGE | COPY_SRC` |
+| scratch | two distinct buffers, each `RealIstft::scratch_size(n)` | `STORAGE | COPY_SRC` |
 
 ### Row power sum — `RowPowerSum`
 
@@ -332,13 +329,14 @@ cargo test
 Unit tests pin the FFT plan against a direct DFT and validate every generated
 WGSL module with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga).
 
-Integration tests run the STFT, reassigned spectrogram, and channelizer end to
-end on any available wgpu adapter (native or software) and compare against
-independent host references. The reassigned tests also check that fractional
-tones, impulses, and STFT power land where they should, and the channelizer
-tests include a full-band STFT-to-time reconstruction plus chunk-carry
-continuation across calls. Tests skip automatically when no adapter is
-available. Headless Linux works with Mesa's llvmpipe through wgpu's GL backend.
+Integration tests run the STFT, reassigned spectrogram, inverse STFT, and real
+processors end to end on any available wgpu adapter (native or software) and
+compare against independent host references. The reassigned tests also check
+that fractional tones, impulses, and STFT power land where they should, and the
+inverse-STFT tests include full-band reconstruction plus chunk-carry and
+resampling continuation across calls. Tests skip automatically when no adapter
+is available. Headless Linux works with Mesa's llvmpipe through wgpu's GL
+backend.
 
 The crate itself compiles for `wasm32-unknown-unknown`:
 

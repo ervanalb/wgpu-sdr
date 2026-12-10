@@ -1,24 +1,21 @@
-//! Real-output channelizer processor.
+//! Real-output inverse STFT processor.
 //!
-//! [`RealChannelizer`] is the complex-to-real counterpart of
-//! [`Channelizer`](super::Channelizer). It takes one-sided complex spectra
-//! (typically the output of [`RealStft`](super::RealStft)), selects a bin
-//! range, overlap-adds adjacent rows, and produces real `f32` time samples.
+//! [`RealIstft`] turns one-sided complex spectra (typically the output of
+//! [`RealStft`](super::RealStft)) into real `f32` time samples: it selects a bin
+//! range and overlap-adds adjacent rows.
 //!
-//! Construction parameters follow the complex channelizer, but bins are
-//! addressed in natural one-sided order (`0` is DC) and the padding describes
-//! the one-sided synthesis lattice: `S = left_pad + n_bins + right_pad` is the
-//! number of non-redundant bins, and each pair of input rows produces
-//! `2 * (S - 1)` real samples. There is no frequency shift and no fftshift to
-//! undo.
+//! Bins are addressed in natural one-sided order (`0` is DC). The padding
+//! describes the one-sided synthesis lattice: `S = left_pad + n_bins +
+//! right_pad` is the number of non-redundant bins, and each pair of input rows
+//! produces `2 * (S - 1)` real samples.
 //!
 //! # Complex-to-real transform
 //!
 //! The selected bins are copied into a length-`S` one-sided synthesis spectrum
 //! at offset `left_pad`, zero elsewhere. That spectrum is extended to the full
 //! conjugate-symmetric length-`K = 2 * (S - 1)` spectrum and inverse
-//! transformed; the real part is the output. When the input is a one-sided
-//! spectrum of a real signal this is the exact real inverse transform.
+//! transformed; the real part is the output. For a one-sided spectrum of a real
+//! signal this is the exact real inverse transform.
 //!
 //! The transform is evaluated with a length-`S - 1` complex inverse FFT:
 //! even/odd output samples are packed into one complex sequence, transformed,
@@ -26,27 +23,23 @@
 //!
 //! # Resampling
 //!
-//! An optional rate factor `rate` resamples the output before it is repacked.
-//! The stream is interpolated with a Catmull-Rom cubic at positions `m * rate`,
-//! so `rate > 1` lowers the output rate and `rate < 1` raises it; `rate = 1`
-//! compiles the resampler out entirely. The stage runs after the overlap-add.
-//!
-//! The CPU keeps the `f64` position of the next output sample and the last
-//! three stream samples, so cubic windows can cross call boundaries without
-//! accumulating an `f32` position. Within a call the kernel evaluates each
-//! position as `phi + m * rate` in `f32`.
+//! `rate` resamples the stream with a Catmull-Rom cubic at positions
+//! `m * rate`: `rate > 1` lowers the output rate, `rate < 1` raises it, and
+//! `rate = 1` compiles the stage out. It runs after the overlap-add. The CPU
+//! retains the `f64` position of the next output and the previous three stream
+//! samples; the kernel evaluates each position as `phi + m * rate` in `f32` and
+//! counts outputs from zero each call.
 //!
 //! # Streaming state
 //!
-//! As with [`Channelizer`](super::Channelizer), an instance tracks one stream
-//! and requires an even number of input rows per call. It owns the pending
-//! overlap half-chunk, the previous row's second half, and a real output
-//! remainder; [`RealChannelizer::reset_state`] starts a new stream. Because
-//! the remainder changes `output_chunks`, query
-//! [`RealChannelizer::output_size`] immediately before `encode`.
+//! As with [`Istft`](super::Istft), an instance tracks one stream and requires
+//! an even number of input rows per call. It owns the pending overlap
+//! half-chunk, the previous row's second half, a real output remainder, and the
+//! resampling position and history; [`RealIstft::reset_state`] starts a new
+//! stream. Because the remainder and resampling phase change `output_chunks`,
+//! query [`RealIstft::output_size`] immediately before `encode`.
 
 use num_complex::Complex;
-use wgpu::util::DeviceExt;
 
 use crate::error::{Error, Result};
 use crate::fft::{BluesteinPlan, FftDirection};
@@ -58,12 +51,12 @@ use super::shared::{self, COMPLEX_F32_BYTES, WORKGROUP_SIZE};
 /// Bytes per real `f32` sample.
 const F32_BYTES: u64 = 4;
 
-/// A complex-to-real channelizer processor.
+/// A complex-to-real inverse STFT processor.
 ///
 /// See the [module documentation](self) for the transform and the
 /// [processor conventions](crate::processors) for the shared API shape.
 #[derive(Debug)]
-pub struct RealChannelizer {
+pub struct RealIstft {
     /// First bin after the selected range (`start_bin + n_bins`).
     end_bin: u32,
     /// Time-domain samples produced per pair of input rows, `2 * (S - 1)`
@@ -102,7 +95,7 @@ pub struct RealChannelizer {
     /// Index of the active buffer in the overlap-state ping-pong pair.
     overlap_active: usize,
     /// Optional cubic resampler; absent when `rate == 1`.
-    resample: Option<ResampleState>,
+    resample: Option<shared::Resampler>,
     /// Output remainder of fewer than `output_chunk` real samples.
     remainder: wgpu::Buffer,
     /// Number of valid samples in `remainder`.
@@ -113,23 +106,8 @@ pub struct RealChannelizer {
     max_binding_size: u64,
 }
 
-/// GPU and CPU state for the cubic resampler.
-#[derive(Debug)]
-struct ResampleState {
-    layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
-    /// Ping-pong history of the last `RESAMPLE_HISTORY` stream samples.
-    history: [wgpu::Buffer; 2],
-    active: usize,
-    /// Position of the next output, in input samples, relative to the next
-    /// call's first new sample.
-    phase: f64,
-    /// Output period in input samples.
-    rate: f64,
-}
-
-impl RealChannelizer {
-    /// Build a real channelizer.
+impl RealIstft {
+    /// Build a real inverse STFT processor.
     ///
     /// `start_bin` and `n_bins` select a contiguous, non-wrapping range of
     /// bins from the input's one-sided, natural-order spectrum (`0` is DC).
@@ -182,7 +160,7 @@ impl RealChannelizer {
             .checked_add(n_bins)
             .and_then(|value| value.checked_add(right_pad))
             .ok_or(Error::AddressOverflow {
-                what: "channelizer one-sided length",
+                what: "istft one-sided length",
             })?;
         if one_sided_usize < 3 {
             return Err(Error::InvalidParameter {
@@ -210,25 +188,25 @@ impl RealChannelizer {
 
         let pre_chirp = shared::storage_buffer(
             device,
-            "wgpu-sdr real channelizer pre-chirp",
+            "wgpu-sdr real istft pre-chirp",
             bytemuck::cast_slice(plan.pre_chirp()),
             wgpu::BufferUsages::STORAGE,
         );
         let post_chirp = shared::storage_buffer(
             device,
-            "wgpu-sdr real channelizer post-chirp",
+            "wgpu-sdr real istft post-chirp",
             bytemuck::cast_slice(plan.post_chirp()),
             wgpu::BufferUsages::STORAGE,
         );
         let kernel_fft = shared::storage_buffer(
             device,
-            "wgpu-sdr real channelizer kernel fft",
+            "wgpu-sdr real istft kernel fft",
             bytemuck::cast_slice(plan.kernel_fft()),
             wgpu::BufferUsages::STORAGE,
         );
         let twiddles = shared::storage_buffer(
             device,
-            "wgpu-sdr real channelizer twiddles",
+            "wgpu-sdr real istft twiddles",
             bytemuck::cast_slice(plan.fft_plan().twiddles()),
             wgpu::BufferUsages::STORAGE,
         );
@@ -237,7 +215,7 @@ impl RealChannelizer {
         let overlap = std::array::from_fn(|index| {
             shared::storage_buffer(
                 device,
-                &format!("wgpu-sdr real channelizer overlap {index}"),
+                &format!("wgpu-sdr real istft overlap {index}"),
                 &vec![0u8; overlap_bytes as usize],
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             )
@@ -245,7 +223,7 @@ impl RealChannelizer {
         let carry_bytes = u64::from(output_chunk.saturating_sub(1)).max(1) * F32_BYTES;
         let remainder = shared::storage_buffer(
             device,
-            "wgpu-sdr real channelizer remainder",
+            "wgpu-sdr real istft remainder",
             &vec![0u8; carry_bytes as usize],
             wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         );
@@ -254,63 +232,63 @@ impl RealChannelizer {
         let write = wgpu::BufferBindingType::Storage { read_only: false };
         let prepare_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr real channelizer prepare bind group layout",
+            "wgpu-sdr real istft prepare bind group layout",
             &[read, write],
         );
         let pack_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr real channelizer pack bind group layout",
+            "wgpu-sdr real istft pack bind group layout",
             &[read, read, write],
         );
         let fft_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr real channelizer fft bind group layout",
+            "wgpu-sdr real istft fft bind group layout",
             &[read, write, read],
         );
         let multiply_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr real channelizer multiply bind group layout",
+            "wgpu-sdr real istft multiply bind group layout",
             &[read, read, write],
         );
         let postprocess_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr real channelizer postprocess bind group layout",
+            "wgpu-sdr real istft postprocess bind group layout",
             &[read, read, write],
         );
         let overlap_layout = shared::create_bind_group_layout(
             device,
-            "wgpu-sdr real channelizer overlap bind group layout",
+            "wgpu-sdr real istft overlap bind group layout",
             &[read, write, read, write],
         );
 
         let prepare_pl = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr real channelizer prepare pipeline layout",
+            "wgpu-sdr real istft prepare pipeline layout",
             &prepare_layout,
         );
         let pack_pl = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr real channelizer pack pipeline layout",
+            "wgpu-sdr real istft pack pipeline layout",
             &pack_layout,
         );
         let fft_pl = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr real channelizer fft pipeline layout",
+            "wgpu-sdr real istft fft pipeline layout",
             &fft_layout,
         );
         let multiply_pl = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr real channelizer multiply pipeline layout",
+            "wgpu-sdr real istft multiply pipeline layout",
             &multiply_layout,
         );
         let postprocess_pl = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr real channelizer postprocess pipeline layout",
+            "wgpu-sdr real istft postprocess pipeline layout",
             &postprocess_layout,
         );
         let overlap_pl = shared::create_pipeline_layout(
             device,
-            "wgpu-sdr real channelizer overlap pipeline layout",
+            "wgpu-sdr real istft overlap pipeline layout",
             &overlap_layout,
         );
 
@@ -326,76 +304,39 @@ impl RealChannelizer {
                 n_bins_u32,
                 start_bin_u32,
             ),
-            "wgpu-sdr real channelizer prepare",
+            "wgpu-sdr real istft prepare",
         );
         let pack_pipeline = shared::create_pipeline(
             device,
             &pack_pl,
             &pack_shader(half, padded_fft_length),
-            "wgpu-sdr real channelizer pack",
+            "wgpu-sdr real istft pack",
         );
         let multiply_pipeline = shared::create_pipeline(
             device,
             &multiply_pl,
             &shared::bluestein_multiply_shader(padded_fft_length, WORKGROUP_SIZE),
-            "wgpu-sdr real channelizer multiply",
+            "wgpu-sdr real istft multiply",
         );
         let postprocess_pipeline = shared::create_pipeline(
             device,
             &postprocess_pl,
             &postprocess_shader(length, half, padded_fft_length),
-            "wgpu-sdr real channelizer postprocess",
+            "wgpu-sdr real istft postprocess",
         );
         let overlap_pipeline = shared::create_pipeline(
             device,
             &overlap_pl,
             &overlap_shader(length),
-            "wgpu-sdr real channelizer overlap",
+            "wgpu-sdr real istft overlap",
         );
-        let resample = if rate == 1.0 {
-            None
-        } else {
-            shared::validate_rate(rate)?;
-            let history_bytes = u64::from(shared::RESAMPLE_HISTORY) * F32_BYTES;
-            let history = std::array::from_fn(|index| {
-                shared::storage_buffer(
-                    device,
-                    &format!("wgpu-sdr real channelizer history {index}"),
-                    &vec![0u8; history_bytes as usize],
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                )
-            });
-            let layout = shared::create_bind_group_layout(
-                device,
-                "wgpu-sdr real channelizer resample bind group layout",
-                &[read, read, write, write, read],
-            );
-            let pipeline_layout = shared::create_pipeline_layout(
-                device,
-                "wgpu-sdr real channelizer resample pipeline layout",
-                &layout,
-            );
-            let pipeline = shared::create_pipeline(
-                device,
-                &pipeline_layout,
-                &shared::resample_shader(false, false, rate as f32, 0, 0.0, WORKGROUP_SIZE),
-                "wgpu-sdr real channelizer resample",
-            );
-            Some(ResampleState {
-                layout,
-                pipeline,
-                history,
-                active: 0,
-                phase: 0.0,
-                rate,
-            })
-        };
+        let resample = shared::Resampler::new(device, false, false, rate, 0, 0.0)?;
         let fft_stages = shared::build_plain_stage_pipelines(
             device,
             &fft_pl,
             plan.fft_plan(),
             padded_fft_length,
-            "wgpu-sdr real channelizer fft",
+            "wgpu-sdr real istft fft",
         );
 
         Ok(Self {
@@ -454,7 +395,7 @@ impl RealChannelizer {
     fn resampled_len(&self, input_rows: u64) -> u64 {
         let length = (input_rows / 2).saturating_mul(u64::from(self.length));
         match &self.resample {
-            Some(resample) => shared::resampled_count(length, resample.rate, resample.phase),
+            Some(resample) => resample.resampled_len(length),
             None => length,
         }
     }
@@ -481,7 +422,7 @@ impl RealChannelizer {
         let resampled_bytes = match &self.resample {
             Some(resample) => {
                 let length = (input_rows / 2).saturating_mul(u64::from(self.length));
-                shared::max_resampled_count(length, resample.rate).saturating_mul(F32_BYTES)
+                resample.max_resampled_len(length).saturating_mul(F32_BYTES)
             }
             None => 0,
         };
@@ -493,22 +434,19 @@ impl RealChannelizer {
     ///
     /// Records clears into `encoder`; nothing is submitted. Encode it after
     /// any work whose state update should be discarded and before the next
-    /// [`RealChannelizer::encode`].
+    /// [`RealIstft::encode`].
     pub fn reset_state(&mut self, encoder: &mut wgpu::CommandEncoder) {
         encoder.clear_buffer(&self.overlap[0], 0, None);
         encoder.clear_buffer(&self.overlap[1], 0, None);
         encoder.clear_buffer(&self.remainder, 0, None);
         if let Some(resample) = &mut self.resample {
-            encoder.clear_buffer(&resample.history[0], 0, None);
-            encoder.clear_buffer(&resample.history[1], 0, None);
-            resample.active = 0;
-            resample.phase = 0.0;
+            resample.reset(encoder);
         }
         self.overlap_active = 0;
         self.carry_len = 0;
     }
 
-    /// Record the channelizer into `encoder`.
+    /// Record the istft into `encoder`.
     ///
     /// `input` is a typed slice of complex `f32` spectra shaped
     /// `[rows, width, 1]`, in natural one-sided bin order (`0` is DC).
@@ -704,32 +642,21 @@ impl RealChannelizer {
         // Per-call resampler parameters live in a tiny buffer created from CPU
         // state, keeping batched encodes independent.
         let resample_params = self.resample.as_ref().map(|resample| {
-            let params = shared::ResampleParams {
-                phasor: [1.0, 0.0],
-                phi: resample.phase as f32,
-                count: resample_count_u32,
-                length: input_stream_len_u32,
-                pad: 0,
-            };
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("wgpu-sdr real channelizer resample params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::STORAGE,
-            })
+            resample.params_buffer(device, input_stream_len_u32, resample_count_u32, [1.0, 0.0])
         });
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("wgpu-sdr real channelizer"),
+                label: Some("wgpu-sdr real istft"),
                 timestamp_writes: None,
             });
 
             // Select bins and zero-pad into scratch 0 as the one-sided
             // synthesis spectrum Y.
-            let prepare = self.bind_group(
+            let prepare = shared::create_bind_group(
                 device,
                 &self.prepare_layout,
-                "wgpu-sdr real channelizer prepare",
+                "wgpu-sdr real istft prepare",
                 &[
                     wgpu::BindingResource::Buffer(input_binding),
                     wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
@@ -745,10 +672,10 @@ impl RealChannelizer {
 
             // Build the half-length complex inverse input G from the one-sided
             // spectrum and apply the Bluestein pre-chirp.
-            let pack = self.bind_group(
+            let pack = shared::create_bind_group(
                 device,
                 &self.pack_layout,
-                "wgpu-sdr real channelizer pack",
+                "wgpu-sdr real istft pack",
                 &[
                     wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
                     self.pre_chirp.as_entire_binding(),
@@ -760,14 +687,23 @@ impl RealChannelizer {
             pass.dispatch_workgroups(widest, rows_u32, 1);
 
             // Bluestein convolution of length K / 2, starting in scratch 1.
-            self.dispatch_fft_chain(&mut pass, device, &scratch_bindings, 1, rows_u32);
+            shared::dispatch_fft_chain(
+                &mut pass,
+                device,
+                &self.fft_layout,
+                &self.twiddles,
+                &self.fft_stages,
+                &scratch_bindings,
+                1,
+                rows_u32,
+            );
             let parity = self.fft_stages.len() % 2;
             let first_result = 1 ^ parity;
             let multiplied = 1 - first_result;
-            let multiply = self.bind_group(
+            let multiply = shared::create_bind_group(
                 device,
                 &self.multiply_layout,
-                "wgpu-sdr real channelizer multiply",
+                "wgpu-sdr real istft multiply",
                 &[
                     wgpu::BindingResource::Buffer(scratch_bindings[first_result].clone()),
                     self.kernel_fft.as_entire_binding(),
@@ -779,14 +715,23 @@ impl RealChannelizer {
             pass.dispatch_workgroups(widest, rows_u32, 1);
 
             // Second FFT, ending in scratch 0.
-            self.dispatch_fft_chain(&mut pass, device, &scratch_bindings, multiplied, rows_u32);
+            shared::dispatch_fft_chain(
+                &mut pass,
+                device,
+                &self.fft_layout,
+                &self.twiddles,
+                &self.fft_stages,
+                &scratch_bindings,
+                multiplied,
+                rows_u32,
+            );
 
             // Unpack the half-length inverse into K real time samples in
             // scratch 1.
-            let postprocess = self.bind_group(
+            let postprocess = shared::create_bind_group(
                 device,
                 &self.postprocess_layout,
-                "wgpu-sdr real channelizer postprocess",
+                "wgpu-sdr real istft postprocess",
                 &[
                     wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
                     self.post_chirp.as_entire_binding(),
@@ -803,10 +748,10 @@ impl RealChannelizer {
 
             // Pairwise 50% overlap-add of the real time rows into the stream in
             // scratch 0. The last pair writes the next call's state.
-            let overlap = self.bind_group(
+            let overlap = shared::create_bind_group(
                 device,
                 &self.overlap_layout,
-                "wgpu-sdr real channelizer overlap",
+                "wgpu-sdr real istft overlap",
                 &[
                     wgpu::BindingResource::Buffer(scratch_bindings[1].clone()),
                     wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
@@ -826,147 +771,47 @@ impl RealChannelizer {
             // least one workgroup runs even when no output sample fits, because
             // the tail is still saved for the next call.
             if let (Some(resample), Some(params)) = (&self.resample, &resample_params) {
-                let bind = self.bind_group(
+                let bind = resample.bind_group(
                     device,
-                    &resample.layout,
-                    "wgpu-sdr real channelizer resample",
-                    &[
-                        wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
-                        resample.history[resample.active].as_entire_binding(),
-                        resample.history[1 - resample.active].as_entire_binding(),
-                        wgpu::BindingResource::Buffer(scratch_bindings[1].clone()),
-                        params.as_entire_binding(),
-                    ],
+                    shared::bind_slice(&scratch[0], scratch_bytes),
+                    shared::bind_slice(&scratch[1], scratch_bytes),
+                    params,
                 );
-                pass.set_pipeline(&resample.pipeline);
+                pass.set_pipeline(resample.pipeline());
                 pass.set_bind_group(0, &bind, &[]);
-                let workgroups = u64::from(resample_count_u32)
-                    .div_ceil(u64::from(WORKGROUP_SIZE))
-                    .max(1) as u32;
-                pass.dispatch_workgroups(workgroups, 1, 1);
+                pass.dispatch_workgroups(shared::Resampler::workgroups(resample_count_u32), 1, 1);
             }
         }
         self.overlap_active = next_overlap;
         if let Some(resample) = &mut self.resample {
-            resample.phase += resample_count as f64 * resample.rate - input_stream_len as f64;
-            resample.active = 1 - resample.active;
+            resample.advance(resample_count, input_stream_len);
         }
 
-        // Repack the reduced real stream into full output rows. The logic
-        // mirrors the complex channelizer with 4-byte samples. With the
-        // resampler present the stream is the contents of the other scratch
-        // buffer.
+        // Repack the reduced real stream into full output rows. With the
+        // resampler present the stream is in the other scratch buffer.
         let stream_source = if self.resample.is_some() {
             &scratch[1]
         } else {
             &scratch[0]
         };
-        let stream_offset = stream_source.offset();
         let carried = u64::from(self.carry_len);
-        let produced = resample_count;
-        let total = carried + produced;
-        let chunk = u64::from(self.output_chunk);
-        let chunks = total / chunk;
-        let split = chunks * chunk;
-        let remainder_len = total - split;
-        debug_assert_eq!(chunks, expected_chunks);
-
-        if chunks == 0 {
-            copy_bytes(
-                encoder,
-                stream_source.buffer(),
-                stream_offset,
-                &self.remainder,
-                carried * F32_BYTES,
-                produced * F32_BYTES,
-            );
-        } else {
-            let output_buffer = output.buffer();
-            let output_offset = output.offset();
-
-            copy_bytes(
-                encoder,
-                &self.remainder,
-                0,
-                output_buffer,
-                output_offset,
-                carried * F32_BYTES,
-            );
-
-            let stream_into_output = split - carried;
-            copy_bytes(
-                encoder,
-                stream_source.buffer(),
-                stream_offset,
-                output_buffer,
-                output_offset + carried * F32_BYTES,
-                stream_into_output * F32_BYTES,
-            );
-
-            let stream_tail = produced - stream_into_output;
-            copy_bytes(
-                encoder,
-                stream_source.buffer(),
-                stream_offset + stream_into_output * F32_BYTES,
-                &self.remainder,
-                0,
-                stream_tail * F32_BYTES,
-            );
-        }
-
-        self.carry_len = remainder_len as u32;
+        debug_assert_eq!(
+            (carried + resample_count) / u64::from(self.output_chunk),
+            expected_chunks
+        );
+        self.carry_len = shared::repack_stream(
+            encoder,
+            stream_source.buffer(),
+            stream_source.offset(),
+            F32_BYTES,
+            &self.remainder,
+            output.buffer(),
+            output.offset(),
+            carried,
+            resample_count,
+            u64::from(self.output_chunk),
+        );
         Ok(())
-    }
-
-    /// Dispatch every stage of the power-of-two FFT starting in `start`.
-    fn dispatch_fft_chain(
-        &self,
-        pass: &mut wgpu::ComputePass<'_>,
-        device: &wgpu::Device,
-        buffers: &[wgpu::BufferBinding<'_>; 2],
-        start: usize,
-        rows: u32,
-    ) {
-        let mut source = start;
-        for stage in &self.fft_stages {
-            let destination = 1 - source;
-            let bind_group = self.bind_group(
-                device,
-                &self.fft_layout,
-                "wgpu-sdr real channelizer fft",
-                &[
-                    wgpu::BindingResource::Buffer(buffers[source].clone()),
-                    wgpu::BindingResource::Buffer(buffers[destination].clone()),
-                    self.twiddles.as_entire_binding(),
-                ],
-            );
-            pass.set_pipeline(&stage.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(stage.workgroups, rows, 1);
-            source = destination;
-        }
-    }
-
-    fn bind_group(
-        &self,
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        label: &str,
-        resources: &[wgpu::BindingResource<'_>],
-    ) -> wgpu::BindGroup {
-        let entries: Vec<wgpu::BindGroupEntry<'_>> = resources
-            .iter()
-            .enumerate()
-            .map(|(binding, resource)| wgpu::BindGroupEntry {
-                binding: binding as u32,
-                resource: resource.clone(),
-            })
-            .collect();
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout,
-            entries: &entries,
-        })
     }
 
     fn check_bindable(
@@ -983,30 +828,6 @@ impl RealChannelizer {
             self.max_binding_size,
         )
     }
-}
-
-/// Copy `bytes` between buffers, skipping empty copies.
-fn copy_bytes(
-    encoder: &mut wgpu::CommandEncoder,
-    source: &wgpu::Buffer,
-    source_offset: u64,
-    destination: &wgpu::Buffer,
-    destination_offset: u64,
-    bytes: u64,
-) {
-    if bytes == 0 {
-        return;
-    }
-    debug_assert_eq!(source_offset % 4, 0);
-    debug_assert_eq!(destination_offset % 4, 0);
-    debug_assert_eq!(bytes % 4, 0);
-    encoder.copy_buffer_to_buffer(
-        source,
-        source_offset,
-        destination,
-        destination_offset,
-        bytes,
-    );
 }
 
 /// WGSL for bin selection and zero padding into the one-sided natural-order
@@ -1214,7 +1035,7 @@ mod tests {
     fn validate(source: &str) {
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
             panic!(
-                "real channelizer shader failed to parse:\n{}\n--- source ---\n{source}",
+                "real inverse STFT shader failed to parse:\n{}\n--- source ---\n{source}",
                 err.emit_to_string(source)
             )
         });
@@ -1224,7 +1045,7 @@ mod tests {
         );
         validator.validate(&module).unwrap_or_else(|err| {
             panic!(
-                "real channelizer shader failed validation:\n{}\n--- source ---\n{source}",
+                "real inverse STFT shader failed validation:\n{}\n--- source ---\n{source}",
                 err.emit_to_string(source)
             )
         });

@@ -1,4 +1,4 @@
-//! End-to-end channelizer tests on a real (or software) wgpu adapter.
+//! End-to-end inverse STFT tests on a real (or software) wgpu adapter.
 //!
 //! When no adapter is available these tests print a skip notice and pass, so
 //! the suite remains usable on headless machines.
@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use wgpu_sdr::{Channelizer, Complex, Error, TypedBufferSlice};
+use wgpu_sdr::{Complex, Error, Istft, TypedBufferSlice};
 
 fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
     let gpu = gpu();
@@ -16,11 +16,11 @@ fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
     gpu
 }
 
-/// Run one channelizer call and return the emitted interleaved `f32`s.
-fn run_channelizer(
+/// Run one inverse STFT call and return the emitted interleaved `f32`s.
+fn run_istft(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &mut Channelizer,
+    processor: &mut Istft,
     spectra: &[f32],
     width: usize,
     rows: usize,
@@ -39,7 +39,7 @@ fn run_channelizer(
     let scratch1 = storage_buffer(device, scratch_size, "scratch1");
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("channelizer"),
+        label: Some("istft"),
     });
     processor
         .encode(
@@ -85,7 +85,7 @@ fn zeros(count: usize) -> Vec<Complex<f64>> {
 }
 
 #[test]
-fn channelizer_matches_the_host_reference() {
+fn istft_matches_the_host_reference() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -102,11 +102,11 @@ fn channelizer_matches_the_host_reference() {
     for (width, start, n_bins, left, right, output_chunk, rows) in configs {
         let samples = f32_samples(rows * width * 2);
         let mut processor =
-            Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0, 1.0).unwrap();
-        let actual = run_channelizer(&device, &queue, &mut processor, &samples, width, rows);
+            Istft::new(&device, start, n_bins, left, right, output_chunk, 0.0, 1.0).unwrap();
+        let actual = run_istft(&device, &queue, &mut processor, &samples, width, rows);
 
         let k = left + n_bins + right;
-        let (expected, _, _) = reference_channelizer(
+        let (expected, _, _) = reference_istft(
             &complex_f64(&samples),
             width,
             start,
@@ -126,7 +126,7 @@ fn channelizer_matches_the_host_reference() {
 }
 
 #[test]
-fn channelizer_preserves_carry_and_overlap_across_calls() {
+fn istft_preserves_carry_and_overlap_across_calls() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -139,7 +139,7 @@ fn channelizer_preserves_carry_and_overlap_across_calls() {
     let samples = f32_samples(rows * width * 2);
     let spectra = complex_f64(&samples);
     let mut processor =
-        Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0, 1.0).unwrap();
+        Istft::new(&device, start, n_bins, left, right, output_chunk, 0.0, 1.0).unwrap();
 
     let mut reference_carry: Vec<Complex<f64>> = Vec::new();
     let mut reference_overlap = zeros(k);
@@ -148,8 +148,8 @@ fn channelizer_preserves_carry_and_overlap_across_calls() {
 
     for (part_index, &part) in parts.iter().enumerate() {
         let call_samples = &samples[offset * width * 2..(offset + part) * width * 2];
-        let actual = run_channelizer(&device, &queue, &mut processor, call_samples, width, part);
-        let (expected, carry, overlap) = reference_channelizer(
+        let actual = run_istft(&device, &queue, &mut processor, call_samples, width, part);
+        let (expected, carry, overlap) = reference_istft(
             &spectra[offset * width..(offset + part) * width],
             width,
             start,
@@ -169,7 +169,7 @@ fn channelizer_preserves_carry_and_overlap_across_calls() {
 
     // The concatenated calls must equal a single reference pass over the whole
     // stream (up to the final remainder, which is not emitted).
-    let (whole, _, _) = reference_channelizer(
+    let (whole, _, _) = reference_istft(
         &spectra,
         width,
         start,
@@ -187,7 +187,7 @@ fn channelizer_preserves_carry_and_overlap_across_calls() {
 /// remainder without producing any output rows; the first full chunk then
 /// drains the old remainder and leaves a new trailing remainder.
 #[test]
-fn channelizer_accumulates_a_remainder_across_short_calls() {
+fn istft_accumulates_a_remainder_across_short_calls() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -200,7 +200,7 @@ fn channelizer_accumulates_a_remainder_across_short_calls() {
     let samples = f32_samples(calls * rows_per_call * width * 2);
     let spectra = complex_f64(&samples);
     let mut processor =
-        Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0, 1.0).unwrap();
+        Istft::new(&device, start, n_bins, left, right, output_chunk, 0.0, 1.0).unwrap();
 
     let mut carry: Vec<Complex<f64>> = Vec::new();
     let mut overlap = zeros(k);
@@ -209,7 +209,7 @@ fn channelizer_accumulates_a_remainder_across_short_calls() {
     for call in 0..calls {
         let offset = call * rows_per_call;
         let call_samples = &samples[offset * width * 2..(offset + rows_per_call) * width * 2];
-        let actual = run_channelizer(
+        let actual = run_istft(
             &device,
             &queue,
             &mut processor,
@@ -217,7 +217,7 @@ fn channelizer_accumulates_a_remainder_across_short_calls() {
             width,
             rows_per_call,
         );
-        let (expected, new_carry, new_overlap) = reference_channelizer(
+        let (expected, new_carry, new_overlap) = reference_istft(
             &spectra[offset * width..(offset + rows_per_call) * width],
             width,
             start,
@@ -236,7 +236,7 @@ fn channelizer_accumulates_a_remainder_across_short_calls() {
 
     // Only the fourth call produces a full chunk.
     assert_eq!(combined.len(), output_chunk * 2);
-    let (whole, _, _) = reference_channelizer(
+    let (whole, _, _) = reference_istft(
         &spectra,
         width,
         start,
@@ -251,7 +251,7 @@ fn channelizer_accumulates_a_remainder_across_short_calls() {
 }
 
 #[test]
-fn channelizer_reconstructs_a_full_band_stft() {
+fn istft_reconstructs_a_full_band_stft() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -260,13 +260,13 @@ fn channelizer_reconstructs_a_full_band_stft() {
     let samples = f32_samples(chunks * chunk * 2);
 
     let spectra = stft_f32_output(&device, &queue, chunk, chunks, &samples);
-    let mut processor = Channelizer::new(&device, 0, chunk, 0, 0, chunk, 0.0, 1.0).unwrap();
+    let mut processor = Istft::new(&device, 0, chunk, 0, 0, chunk, 0.0, 1.0).unwrap();
     let rows = 2 * chunks;
-    let output = run_channelizer(&device, &queue, &mut processor, &spectra, chunk, rows);
+    let output = run_istft(&device, &queue, &mut processor, &spectra, chunk, rows);
 
     // One chunk of delay: the first output chunk is the implicit silence
     // prefix, each later chunk is the previous input chunk, and the last input
-    // chunk is still pending in the channelizer state.
+    // chunk is still pending in the istft state.
     assert_eq!(output.len(), chunks * chunk * 2);
     for (index, &value) in output.iter().take(chunk * 2).enumerate() {
         assert!(
@@ -290,18 +290,18 @@ fn channelizer_reconstructs_a_full_band_stft() {
 }
 
 #[test]
-fn channelizer_validates_configuration_and_slices() {
+fn istft_validates_configuration_and_slices() {
     let Some((device, _queue)) = setup() else {
         return;
     };
 
     // Odd transform length is rejected at construction.
-    let err = Channelizer::new(&device, 0, 2, 1, 0, 8, 0.0, 1.0).unwrap_err();
+    let err = Istft::new(&device, 0, 2, 1, 0, 8, 0.0, 1.0).unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter { .. }),
         "unexpected error: {err}"
     );
-    let err = Channelizer::new(&device, 0, 4, 2, 2, 0, 0.0, 1.0).unwrap_err();
+    let err = Istft::new(&device, 0, 4, 2, 2, 0, 0.0, 1.0).unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter { .. }),
         "unexpected error: {err}"
@@ -311,7 +311,7 @@ fn channelizer_validates_configuration_and_slices() {
     let rows = 4usize;
     let (start, n_bins, left, right, output_chunk) = (10usize, 4usize, 2usize, 2usize, 8usize);
     let mut processor =
-        Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0, 1.0).unwrap();
+        Istft::new(&device, start, n_bins, left, right, output_chunk, 0.0, 1.0).unwrap();
     let chunks = processor.output_chunks(rows as u64);
     let output_size = processor.output_size(rows as u64);
     let scratch_size = processor.scratch_size(rows as u64);
@@ -471,7 +471,7 @@ fn assert_shifted(actual: &[f32], reference: &[Complex<f64>], omega: f64, label:
 }
 
 #[test]
-fn channelizer_applies_an_output_frequency_shift() {
+fn istft_applies_an_output_frequency_shift() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -487,7 +487,7 @@ fn channelizer_applies_an_output_frequency_shift() {
 
     for (width, start, n_bins, left, right, output_chunk, rows, omega) in configs {
         let samples = f32_samples(rows * width * 2);
-        let mut processor = Channelizer::new(
+        let mut processor = Istft::new(
             &device,
             start,
             n_bins,
@@ -498,10 +498,10 @@ fn channelizer_applies_an_output_frequency_shift() {
             1.0,
         )
         .unwrap();
-        let actual = run_channelizer(&device, &queue, &mut processor, &samples, width, rows);
+        let actual = run_istft(&device, &queue, &mut processor, &samples, width, rows);
 
         let k = left + n_bins + right;
-        let (expected, _, _) = reference_channelizer(
+        let (expected, _, _) = reference_istft(
             &complex_f64(&samples),
             width,
             start,
@@ -522,7 +522,7 @@ fn channelizer_applies_an_output_frequency_shift() {
 }
 
 #[test]
-fn channelizer_shift_phase_continues_across_calls() {
+fn istft_shift_phase_continues_across_calls() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -535,7 +535,7 @@ fn channelizer_shift_phase_continues_across_calls() {
 
     let samples = f32_samples(rows * width * 2);
     let spectra = complex_f64(&samples);
-    let mut processor = Channelizer::new(
+    let mut processor = Istft::new(
         &device,
         start,
         n_bins,
@@ -551,13 +551,13 @@ fn channelizer_shift_phase_continues_across_calls() {
     let mut offset = 0usize;
     for &part in &parts {
         let call_samples = &samples[offset * width * 2..(offset + part) * width * 2];
-        let actual = run_channelizer(&device, &queue, &mut processor, call_samples, width, part);
+        let actual = run_istft(&device, &queue, &mut processor, call_samples, width, part);
         combined.extend_from_slice(&actual);
         offset += part;
     }
 
     // The concatenated calls are the continuous, shifted output stream.
-    let (whole, _, _) = reference_channelizer(
+    let (whole, _, _) = reference_istft(
         &spectra,
         width,
         start,
@@ -572,12 +572,12 @@ fn channelizer_shift_phase_continues_across_calls() {
 }
 
 #[test]
-fn channelizer_rejects_non_finite_omega() {
+fn istft_rejects_non_finite_omega() {
     let Some((device, _queue)) = setup() else {
         return;
     };
     for omega in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let err = Channelizer::new(&device, 0, 2, 0, 0, 8, omega, 1.0).unwrap_err();
+        let err = Istft::new(&device, 0, 2, 0, 0, 8, omega, 1.0).unwrap_err();
         assert!(
             matches!(err, Error::InvalidParameter { name: "omega", .. }),
             "omega {omega}: unexpected error {err}"
@@ -589,7 +589,7 @@ fn channelizer_rejects_non_finite_omega() {
 /// starting phasor. This exercises the per-call CPU phasor upload rather than a
 /// shared buffer written through the queue.
 #[test]
-fn channelizer_shift_batches_multiple_calls_in_one_submission() {
+fn istft_shift_batches_multiple_calls_in_one_submission() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -602,7 +602,7 @@ fn channelizer_shift_batches_multiple_calls_in_one_submission() {
 
     let samples = f32_samples(rows * width * 2);
     let spectra = complex_f64(&samples);
-    let mut processor = Channelizer::new(
+    let mut processor = Istft::new(
         &device,
         start,
         n_bins,
@@ -622,7 +622,7 @@ fn channelizer_shift_batches_multiple_calls_in_one_submission() {
 
     // Record both calls into one encoder, then submit once.
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("batched shifted channelizer"),
+        label: Some("batched shifted istft"),
     });
     let mut outputs = Vec::new();
     let mut offset = 0usize;
@@ -663,7 +663,7 @@ fn channelizer_shift_batches_multiple_calls_in_one_submission() {
         combined.extend_from_slice(bytemuck::cast_slice::<u8, f32>(&raw[..size as usize]));
     }
 
-    let (whole, _, _) = reference_channelizer(
+    let (whole, _, _) = reference_istft(
         &spectra,
         width,
         start,
@@ -695,7 +695,7 @@ fn reference_produced_stream(
     let mut produced = Vec::new();
     let mut offset = 0usize;
     for &part in parts {
-        let (output, carry, new_overlap) = reference_channelizer(
+        let (output, carry, new_overlap) = reference_istft(
             &spectra[offset * width..(offset + part) * width],
             width,
             start,
@@ -820,7 +820,7 @@ fn expected_resampled(
 }
 
 #[test]
-fn channelizer_resamples_the_output() {
+fn istft_resamples_the_output() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -839,7 +839,7 @@ fn channelizer_resamples_the_output() {
 
     for (width, start, n_bins, left, right, output_chunk, rows, omega, rate) in configs {
         let samples = f32_samples(rows * width * 2);
-        let mut processor = Channelizer::new(
+        let mut processor = Istft::new(
             &device,
             start,
             n_bins,
@@ -850,7 +850,7 @@ fn channelizer_resamples_the_output() {
             rate,
         )
         .unwrap();
-        let actual = run_channelizer(&device, &queue, &mut processor, &samples, width, rows);
+        let actual = run_istft(&device, &queue, &mut processor, &samples, width, rows);
         let expected = expected_resampled(
             &samples,
             width,
@@ -872,7 +872,7 @@ fn channelizer_resamples_the_output() {
 }
 
 #[test]
-fn channelizer_resample_phase_continues_across_calls() {
+fn istft_resample_phase_continues_across_calls() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -883,7 +883,7 @@ fn channelizer_resample_phase_continues_across_calls() {
     let (omega, rate) = (0.09f64, 0.7f64);
 
     let samples = f32_samples(rows * width * 2);
-    let mut processor = Channelizer::new(
+    let mut processor = Istft::new(
         &device,
         start,
         n_bins,
@@ -899,7 +899,7 @@ fn channelizer_resample_phase_continues_across_calls() {
     let mut offset = 0usize;
     for &part in &parts {
         let call_samples = &samples[offset * width * 2..(offset + part) * width * 2];
-        let actual = run_channelizer(&device, &queue, &mut processor, call_samples, width, part);
+        let actual = run_istft(&device, &queue, &mut processor, call_samples, width, part);
         combined.extend_from_slice(&actual);
         offset += part;
     }
@@ -920,12 +920,12 @@ fn channelizer_resample_phase_continues_across_calls() {
 }
 
 #[test]
-fn channelizer_rejects_invalid_rates() {
+fn istft_rejects_invalid_rates() {
     let Some((device, _queue)) = setup() else {
         return;
     };
     for rate in [0.0f64, -1.0, f64::NAN, f64::INFINITY] {
-        let err = Channelizer::new(&device, 0, 2, 0, 0, 8, 0.0, rate).unwrap_err();
+        let err = Istft::new(&device, 0, 2, 0, 0, 8, 0.0, rate).unwrap_err();
         assert!(
             matches!(err, Error::InvalidParameter { name: "rate", .. }),
             "rate {rate}: unexpected error {err}"
@@ -936,7 +936,7 @@ fn channelizer_rejects_invalid_rates() {
 /// Two shifted, resampled calls recorded into one submission must each keep
 /// their own parameters and alternate the history buffers correctly.
 #[test]
-fn channelizer_resample_batches_multiple_calls_in_one_submission() {
+fn istft_resample_batches_multiple_calls_in_one_submission() {
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -947,7 +947,7 @@ fn channelizer_resample_batches_multiple_calls_in_one_submission() {
     let (omega, rate) = (0.09f64, 0.7f64);
 
     let samples = f32_samples(rows * width * 2);
-    let mut processor = Channelizer::new(
+    let mut processor = Istft::new(
         &device,
         start,
         n_bins,
