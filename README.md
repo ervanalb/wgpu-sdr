@@ -166,12 +166,13 @@ center.
 
 When `omega` is non-zero, the emitted stream is multiplied by
 `exp(j * omega * n)`, with `n` counting output samples across calls; this is a
-fused multiply in the overlap-add kernel. The phase state is the exact number
-of samples produced so far, kept as a 32-bit counter and advanced once per
-call, and each sample's phase is computed from a fixed-point cycle increment.
-No `f32` phasor is accumulated sample by sample, so long streams do not drift.
-Passing `omega = 0` compiles the shift out. The counter wraps after `2^32`
-output samples.
+fused multiply in the overlap-add kernel. The phase of the next output sample
+is retained on the CPU as an `f64` angle: each call uploads its starting
+phasor (a few bytes) and then advances the angle by `omega * samples_produced`
+in `f64`, reduced modulo `2*pi`. The kernel counts samples from zero within the
+call and evaluates the ramp with a fixed-point cycle increment, so no `f32`
+phasor is accumulated sample by sample. There is no total stream-length limit
+and no cross-call drift. Passing `omega = 0` compiles the shift out.
 
 The persistent overlap-add, remainder, and shift-phase state live in
 processor-owned buffers; `Channelizer::reset_state` starts a new stream.

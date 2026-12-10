@@ -582,3 +582,94 @@ fn channelizer_rejects_non_finite_omega() {
         );
     }
 }
+
+/// Two shifted calls recorded into a single submission must each use their own
+/// starting phasor. This exercises the per-call CPU phasor upload rather than a
+/// shared buffer written through the queue.
+#[test]
+fn channelizer_shift_batches_multiple_calls_in_one_submission() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let (width, start, n_bins, left, right, output_chunk) =
+        (64usize, 10usize, 20usize, 7usize, 7usize, 16usize);
+    let rows = 10usize;
+    let parts = [4usize, 6];
+    let omega = 0.211f64;
+    let k = left + n_bins + right;
+
+    let samples = f32_samples(rows * width * 2);
+    let spectra = complex_f64(&samples);
+    let mut processor = Channelizer::new(
+        &device,
+        start,
+        n_bins,
+        left,
+        right,
+        output_chunk,
+        omega as f32,
+    )
+    .unwrap();
+
+    let input = storage_buffer(&device, (rows * width * 8) as u64, "input");
+    queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
+    let scratch_size = processor.scratch_size(rows as u64);
+    let scratch0 = storage_buffer(&device, scratch_size, "scratch0");
+    let scratch1 = storage_buffer(&device, scratch_size, "scratch1");
+
+    // Record both calls into one encoder, then submit once.
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("batched shifted channelizer"),
+    });
+    let mut outputs = Vec::new();
+    let mut offset = 0usize;
+    for &part in &parts {
+        let output_size = processor.output_size(part as u64);
+        let output = storage_buffer(&device, output_size.max(4), "output");
+        processor
+            .encode(
+                &device,
+                TypedBufferSlice::new(
+                    input.slice(
+                        offset as u64 * width as u64 * 8..(offset + part) as u64 * width as u64 * 8,
+                    ),
+                    [part as u64, width as u64, 1],
+                )
+                .unwrap(),
+                TypedBufferSlice::new(
+                    output.slice(..),
+                    [
+                        processor.output_chunks(part as u64),
+                        processor.output_chunk() as u64,
+                        1,
+                    ],
+                )
+                .unwrap(),
+                [scratch0.slice(..), scratch1.slice(..)],
+                &mut encoder,
+            )
+            .unwrap();
+        outputs.push((output, output_size));
+        offset += part;
+    }
+    submit(&device, &queue, encoder);
+
+    let mut combined = Vec::new();
+    for (output, size) in outputs {
+        let raw = read(&device, &queue, &output);
+        combined.extend_from_slice(bytemuck::cast_slice::<u8, f32>(&raw[..size as usize]));
+    }
+
+    let (whole, _, _) = reference_channelizer(
+        &spectra,
+        width,
+        start,
+        n_bins,
+        left,
+        right,
+        output_chunk,
+        &[],
+        &zeros(k),
+    );
+    assert_shifted(&combined, &whole, omega, "batched shifted calls");
+}
