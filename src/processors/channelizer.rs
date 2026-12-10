@@ -65,6 +65,21 @@
 //! accumulated sample by sample. This avoids drift and has no total stream
 //! length limit. Passing `omega = 0` compiles the shift out entirely.
 //!
+//! # Resampling
+//!
+//! An optional rate factor `rate` resamples the shifted output before it is
+//! repacked. The stream is interpolated with a Catmull-Rom cubic at positions
+//! `m * rate`, so `rate > 1` lowers the output rate and `rate < 1` raises it;
+//! `rate = 1` compiles the resampler out entirely. The stage runs after the
+//! overlap-add and the frequency shift.
+//!
+//! As with the shift, no `f32` position is accumulated: the CPU keeps the
+//! `f64` position of the next output sample and the last few stream samples in
+//! a small history buffer, and the kernel counts outputs from zero within the
+//! call. Sample positions are computed with a 64-bit split multiply of the
+//! integer index. This keeps the phase exact across calls and lets cubic
+//! windows cross call boundaries.
+//!
 //! # Streaming state
 //!
 //! An instance tracks one stream and requires an even number of input rows per
@@ -147,6 +162,8 @@ pub struct Channelizer {
     overlap_active: usize,
     /// Optional output frequency shift; absent when `omega == 0`.
     shift: Option<ShiftState>,
+    /// Optional cubic resampler; absent when `rate == 1`.
+    resample: Option<ResampleState>,
     /// Output remainder of fewer than `M` samples.
     remainder: wgpu::Buffer,
     /// Number of valid samples in `remainder`.
@@ -187,6 +204,21 @@ struct ShiftPhase {
     residual: f32,
 }
 
+/// GPU and CPU state for the cubic resampler.
+#[derive(Debug)]
+struct ResampleState {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    /// Ping-pong history of the last `RESAMPLE_HISTORY` stream samples.
+    history: [wgpu::Buffer; 2],
+    active: usize,
+    /// Position of the next output, in input samples, relative to the next
+    /// call's first new sample.
+    phase: f64,
+    /// Output period in input samples.
+    rate: f64,
+}
+
 /// Split `omega` (radians per sample) into a fixed-point phase increment.
 fn shift_phase(omega: f32) -> ShiftPhase {
     const SCALE: f64 = 4_294_967_296.0; // 2^32
@@ -211,6 +243,11 @@ impl Channelizer {
     /// sample: when non-zero, the output stream is multiplied by
     /// `exp(j * omega * n)`, where `n` counts output samples across calls.
     /// Passing `0.0` compiles the shift out entirely.
+    ///
+    /// `rate` resamples the output by cubic interpolation at a period of
+    /// `rate` input samples: `rate > 1` lowers the output rate and `rate < 1`
+    /// raises it. Passing `1.0` compiles the resampler out entirely.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
         start_bin: usize,
@@ -219,6 +256,7 @@ impl Channelizer {
         right_pad: usize,
         output_chunk: usize,
         omega: f32,
+        rate: f64,
     ) -> Result<Self> {
         if !omega.is_finite() {
             return Err(Error::InvalidParameter {
@@ -443,6 +481,55 @@ impl Channelizer {
                 omega: f64::from(omega),
             })
         };
+        // The cubic resampler is a separate pass after overlap-add unless the
+        // rate is exactly one. When a frequency shift is present, it is folded
+        // into this pass instead of the overlap kernel.
+        let resample = if rate == 1.0 {
+            None
+        } else {
+            let rate_split = shared::split_rate(rate)?;
+            let shift_split = shift_phase(omega);
+            let history_bytes = u64::from(shared::RESAMPLE_HISTORY) * COMPLEX_F32_BYTES;
+            let history = std::array::from_fn(|index| {
+                shared::storage_buffer(
+                    device,
+                    &format!("wgpu-sdr channelizer resample history {index}"),
+                    &vec![0u8; history_bytes as usize],
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                )
+            });
+            let layout = shared::create_bind_group_layout(
+                device,
+                "wgpu-sdr channelizer resample bind group layout",
+                &[read, read, write, write, read],
+            );
+            let pipeline_layout = shared::create_pipeline_layout(
+                device,
+                "wgpu-sdr channelizer resample pipeline layout",
+                &layout,
+            );
+            let pipeline = shared::create_pipeline(
+                device,
+                &pipeline_layout,
+                &shared::resample_shader(
+                    true,
+                    omega != 0.0,
+                    rate_split,
+                    shift_split.step,
+                    shift_split.residual,
+                    WORKGROUP_SIZE,
+                ),
+                "wgpu-sdr channelizer resample",
+            );
+            Some(ResampleState {
+                layout,
+                pipeline,
+                history,
+                active: 0,
+                phase: 0.0,
+                rate,
+            })
+        };
         let fft_stages = shared::build_plain_stage_pipelines(
             device,
             &fft_pl,
@@ -473,6 +560,7 @@ impl Channelizer {
             overlap,
             overlap_active: 0,
             shift,
+            resample,
             remainder,
             carry_len: 0,
             buffer_alignment: limits.buffer_alignment,
@@ -488,14 +576,24 @@ impl Channelizer {
 
     /// Number of full output rows produced by `input_rows` input rows.
     ///
-    /// `input_rows` must be even. Every pair of rows produces one
-    /// `K`-sample chunk, so `M == K` yields exactly `input_rows / 2` output
-    /// rows. Accounts for the persistent remainder from earlier calls, which
-    /// `encode` updates; query this immediately before `encode`.
+    /// `input_rows` must be even. Each pair of rows produces one `K`-sample
+    /// chunk before any resampling. Accounts for the persistent remainder and
+    /// resampling phase, which `encode` updates; query this immediately before
+    /// `encode`. When `rate == 1` this is exactly the pre-resampling count.
     pub fn output_chunks(&self, input_rows: u64) -> u64 {
-        let produced = (input_rows / 2).saturating_mul(u64::from(self.length));
+        let produced = self.resampled_len(input_rows);
         let total = u64::from(self.carry_len).saturating_add(produced);
         total / u64::from(self.output_chunk)
+    }
+
+    /// Samples entering the repacker for `input_rows` input rows, after the
+    /// optional resampler.
+    fn resampled_len(&self, input_rows: u64) -> u64 {
+        let length = (input_rows / 2).saturating_mul(u64::from(self.length));
+        match &self.resample {
+            Some(resample) => shared::resampled_count(length, resample.rate, resample.phase),
+            None => length,
+        }
     }
 
     /// Bytes produced by `input_rows` input rows.
@@ -508,19 +606,27 @@ impl Channelizer {
     /// Scratch bytes required **per scratch buffer** to process `input_rows`
     /// input rows.
     ///
-    /// [`encode`](Self::encode) takes two such buffers, each holding one
-    /// Bluestein working array of
-    /// [`padded_fft_length`](Self::padded_fft_length) complex samples per
-    /// input row. Both are zero for zero rows and may be shared with other
-    /// processors.
+    /// [`encode`](Self::encode) takes two such buffers. Each holds one
+    /// Bluestein working array of `padded_fft_length` complex samples per input
+    /// row; when `rate != 1` it must additionally hold the resampled output,
+    /// and the returned size is the larger requirement. Both are zero for zero
+    /// rows and may be shared with other processors.
     pub fn scratch_size(&self, input_rows: u64) -> u64 {
-        input_rows
+        let fft_bytes = input_rows
             .saturating_mul(u64::from(self.padded_fft_length))
-            .saturating_mul(COMPLEX_F32_BYTES)
+            .saturating_mul(COMPLEX_F32_BYTES);
+        let resampled_bytes = match &self.resample {
+            Some(resample) => {
+                let length = (input_rows / 2).saturating_mul(u64::from(self.length));
+                shared::max_resampled_count(length, resample.rate).saturating_mul(COMPLEX_F32_BYTES)
+            }
+            None => 0,
+        };
+        fft_bytes.max(resampled_bytes)
     }
 
-    /// Zero the overlap, remainder, and frequency-shift phase state so the
-    /// next call starts a new stream.
+    /// Zero the overlap, remainder, frequency-shift, and resampling state so
+    /// the next call starts a new stream.
     ///
     /// Records clears into `encoder`; nothing is submitted. Encode it after
     /// any work whose state update should be discarded and before the next
@@ -531,6 +637,12 @@ impl Channelizer {
         encoder.clear_buffer(&self.remainder, 0, None);
         if let Some(shift) = &mut self.shift {
             shift.phase = 0.0;
+        }
+        if let Some(resample) = &mut self.resample {
+            encoder.clear_buffer(&resample.history[0], 0, None);
+            encoder.clear_buffer(&resample.history[1], 0, None);
+            resample.active = 0;
+            resample.phase = 0.0;
         }
         self.overlap_active = 0;
         self.carry_len = 0;
@@ -608,12 +720,34 @@ impl Channelizer {
         let input_samples = rows.checked_mul(width).ok_or(Error::AddressOverflow {
             what: "input sample count",
         })?;
-        let scratch_bytes = rows
+        let input_stream_len =
+            pairs
+                .checked_mul(u64::from(self.length))
+                .ok_or(Error::AddressOverflow {
+                    what: "stream sample count",
+                })?;
+        let resample_count = self.resampled_len(rows);
+        let input_stream_len_u32 =
+            u32::try_from(input_stream_len).map_err(|_| Error::AddressOverflow {
+                what: "stream sample count",
+            })?;
+        let resample_count_u32 =
+            u32::try_from(resample_count).map_err(|_| Error::AddressOverflow {
+                what: "resampled sample count",
+            })?;
+        let fft_bytes = rows
             .checked_mul(u64::from(self.padded_fft_length))
             .and_then(|count| count.checked_mul(COMPLEX_F32_BYTES))
             .ok_or(Error::AddressOverflow {
                 what: "scratch byte length",
             })?;
+        let resampled_bytes =
+            resample_count
+                .checked_mul(COMPLEX_F32_BYTES)
+                .ok_or(Error::AddressOverflow {
+                    what: "resampled byte length",
+                })?;
+        let scratch_bytes = fft_bytes.max(resampled_bytes);
         let required_output = expected_chunks
             .checked_mul(u64::from(self.output_chunk))
             .and_then(|count| count.checked_mul(COMPLEX_F32_BYTES))
@@ -715,12 +849,35 @@ impl Channelizer {
         // It is put in a tiny per-call buffer rather than a shared one so that
         // several encodes recorded into one submission each keep their own
         // value; a queue write to a shared buffer would be ordered ahead of
-        // earlier recorded passes.
-        let shift_phasor = self.shift.as_ref().map(|shift| {
-            let phasor = [shift.phase.cos() as f32, shift.phase.sin() as f32];
+        // earlier recorded passes. When the resampler is present it carries the
+        // phasor in its own parameter buffer instead.
+        let start_phasor = self
+            .shift
+            .as_ref()
+            .map(|shift| [shift.phase.cos() as f32, shift.phase.sin() as f32]);
+        let shift_phasor = if self.resample.is_none() {
+            start_phasor.map(|phasor| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("wgpu-sdr channelizer shift phasor"),
+                    contents: bytemuck::cast_slice(&phasor),
+                    usage: wgpu::BufferUsages::STORAGE,
+                })
+            })
+        } else {
+            None
+        };
+        let resample_params = self.resample.as_ref().map(|resample| {
+            let floor = resample.phase.floor();
+            let params = shared::ResampleParams {
+                phasor: start_phasor.unwrap_or([1.0, 0.0]),
+                phi_f: (resample.phase - floor) as f32,
+                phi_i: floor as i32,
+                count: resample_count_u32,
+                length: input_stream_len_u32,
+            };
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("wgpu-sdr channelizer shift phasor"),
-                contents: bytemuck::cast_slice(&phasor),
+                label: Some("wgpu-sdr channelizer resample params"),
+                contents: bytemuck::bytes_of(&params),
                 usage: wgpu::BufferUsages::STORAGE,
             })
         });
@@ -817,22 +974,56 @@ impl Channelizer {
                 pass.set_bind_group(0, &overlap, &[]);
             }
             pass.dispatch_workgroups(overlap_size, pairs_u32, 1);
+
+            // Cubic-resample the stream into the other scratch buffer. At
+            // least one workgroup runs even when no output sample fits, because
+            // the tail is still saved for the next call.
+            if let (Some(resample), Some(params)) = (&self.resample, &resample_params) {
+                let bind = self.bind_group(
+                    device,
+                    &resample.layout,
+                    "wgpu-sdr channelizer resample",
+                    &[
+                        wgpu::BindingResource::Buffer(scratch_bindings[1].clone()),
+                        resample.history[resample.active].as_entire_binding(),
+                        resample.history[1 - resample.active].as_entire_binding(),
+                        wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
+                        params.as_entire_binding(),
+                    ],
+                );
+                pass.set_pipeline(&resample.pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                let workgroups = u64::from(resample_count_u32)
+                    .div_ceil(u64::from(WORKGROUP_SIZE))
+                    .max(1) as u32;
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
         }
         self.overlap_active = next_overlap;
+        if let Some(resample) = &mut self.resample {
+            // Position of the next output relative to the next call's stream.
+            resample.phase += resample_count as f64 * resample.rate - input_stream_len as f64;
+            resample.active = 1 - resample.active;
+        }
         if let Some(shift) = &mut self.shift {
-            let produced = pairs.saturating_mul(u64::from(self.length)) as f64;
-            shift.phase = (shift.phase + shift.omega * produced).rem_euclid(std::f64::consts::TAU);
+            shift.phase = (shift.phase + shift.omega * input_stream_len as f64)
+                .rem_euclid(std::f64::consts::TAU);
         }
 
         // Repack the reduced stream into full M-sample output rows. When the
         // old remainder plus this call's stream is shorter than one chunk, the
         // old remainder stays in place and the stream is appended after it.
         // Otherwise the old remainder is copied into the first output row
-        // before the remainder buffer is overwritten.
-        let stream_source = &scratch[1];
+        // before the remainder buffer is overwritten. With the resampler
+        // present the stream is the contents of the other scratch buffer.
+        let stream_source = if self.resample.is_some() {
+            &scratch[0]
+        } else {
+            &scratch[1]
+        };
         let stream_offset = stream_source.offset();
         let carried = u64::from(self.carry_len);
-        let produced = pairs.saturating_mul(u64::from(self.length));
+        let produced = resample_count;
         let total = carried + produced;
         let chunk = u64::from(self.output_chunk);
         let chunks = total / chunk;
@@ -1265,6 +1456,26 @@ mod tests {
                 shift_phase(0.123).step,
                 shift_phase(0.123).residual,
             ));
+            for rate in [0.5f64, 1.3, 2.5] {
+                let split = shared::split_rate(rate).unwrap();
+                let shift = shift_phase(0.123);
+                validate(&shared::resample_shader(
+                    true,
+                    false,
+                    split,
+                    shift.step,
+                    shift.residual,
+                    WORKGROUP_SIZE,
+                ));
+                validate(&shared::resample_shader(
+                    true,
+                    true,
+                    split,
+                    shift.step,
+                    shift.residual,
+                    WORKGROUP_SIZE,
+                ));
+            }
 
             for stage in plan.fft_plan().stages() {
                 validate(&crate::kernels::render_plain_stage(

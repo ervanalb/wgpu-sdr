@@ -102,7 +102,7 @@ fn channelizer_matches_the_host_reference() {
     for (width, start, n_bins, left, right, output_chunk, rows) in configs {
         let samples = f32_samples(rows * width * 2);
         let mut processor =
-            Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
+            Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0, 1.0).unwrap();
         let actual = run_channelizer(&device, &queue, &mut processor, &samples, width, rows);
 
         let k = left + n_bins + right;
@@ -139,7 +139,7 @@ fn channelizer_preserves_carry_and_overlap_across_calls() {
     let samples = f32_samples(rows * width * 2);
     let spectra = complex_f64(&samples);
     let mut processor =
-        Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
+        Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0, 1.0).unwrap();
 
     let mut reference_carry: Vec<Complex<f64>> = Vec::new();
     let mut reference_overlap = zeros(k);
@@ -200,7 +200,7 @@ fn channelizer_accumulates_a_remainder_across_short_calls() {
     let samples = f32_samples(calls * rows_per_call * width * 2);
     let spectra = complex_f64(&samples);
     let mut processor =
-        Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
+        Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0, 1.0).unwrap();
 
     let mut carry: Vec<Complex<f64>> = Vec::new();
     let mut overlap = zeros(k);
@@ -260,7 +260,7 @@ fn channelizer_reconstructs_a_full_band_stft() {
     let samples = f32_samples(chunks * chunk * 2);
 
     let spectra = stft_f32_output(&device, &queue, chunk, chunks, &samples);
-    let mut processor = Channelizer::new(&device, 0, chunk, 0, 0, chunk, 0.0).unwrap();
+    let mut processor = Channelizer::new(&device, 0, chunk, 0, 0, chunk, 0.0, 1.0).unwrap();
     let rows = 2 * chunks;
     let output = run_channelizer(&device, &queue, &mut processor, &spectra, chunk, rows);
 
@@ -296,12 +296,12 @@ fn channelizer_validates_configuration_and_slices() {
     };
 
     // Odd transform length is rejected at construction.
-    let err = Channelizer::new(&device, 0, 2, 1, 0, 8, 0.0).unwrap_err();
+    let err = Channelizer::new(&device, 0, 2, 1, 0, 8, 0.0, 1.0).unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter { .. }),
         "unexpected error: {err}"
     );
-    let err = Channelizer::new(&device, 0, 4, 2, 2, 0, 0.0).unwrap_err();
+    let err = Channelizer::new(&device, 0, 4, 2, 2, 0, 0.0, 1.0).unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter { .. }),
         "unexpected error: {err}"
@@ -311,7 +311,7 @@ fn channelizer_validates_configuration_and_slices() {
     let rows = 4usize;
     let (start, n_bins, left, right, output_chunk) = (10usize, 4usize, 2usize, 2usize, 8usize);
     let mut processor =
-        Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
+        Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0, 1.0).unwrap();
     let chunks = processor.output_chunks(rows as u64);
     let output_size = processor.output_size(rows as u64);
     let scratch_size = processor.scratch_size(rows as u64);
@@ -495,6 +495,7 @@ fn channelizer_applies_an_output_frequency_shift() {
             right,
             output_chunk,
             omega as f32,
+            1.0,
         )
         .unwrap();
         let actual = run_channelizer(&device, &queue, &mut processor, &samples, width, rows);
@@ -542,6 +543,7 @@ fn channelizer_shift_phase_continues_across_calls() {
         right,
         output_chunk,
         omega as f32,
+        1.0,
     )
     .unwrap();
 
@@ -575,7 +577,7 @@ fn channelizer_rejects_non_finite_omega() {
         return;
     };
     for omega in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let err = Channelizer::new(&device, 0, 2, 0, 0, 8, omega).unwrap_err();
+        let err = Channelizer::new(&device, 0, 2, 0, 0, 8, omega, 1.0).unwrap_err();
         assert!(
             matches!(err, Error::InvalidParameter { name: "omega", .. }),
             "omega {omega}: unexpected error {err}"
@@ -608,6 +610,7 @@ fn channelizer_shift_batches_multiple_calls_in_one_submission() {
         right,
         output_chunk,
         omega as f32,
+        1.0,
     )
     .unwrap();
 
@@ -672,4 +675,349 @@ fn channelizer_shift_batches_multiple_calls_in_one_submission() {
         &zeros(k),
     );
     assert_shifted(&combined, &whole, omega, "batched shifted calls");
+}
+
+/// Reconstruct the full pre-resampling stream produced across `parts` calls.
+#[allow(clippy::too_many_arguments)]
+fn reference_produced_stream(
+    spectra: &[Complex<f64>],
+    width: usize,
+    start: usize,
+    n_bins: usize,
+    left: usize,
+    right: usize,
+    output_chunk: usize,
+    parts: &[usize],
+) -> Vec<Complex<f64>> {
+    let k = left + n_bins + right;
+    let mut previous_carry: Vec<Complex<f64>> = Vec::new();
+    let mut overlap = zeros(k);
+    let mut produced = Vec::new();
+    let mut offset = 0usize;
+    for &part in parts {
+        let (output, carry, new_overlap) = reference_channelizer(
+            &spectra[offset * width..(offset + part) * width],
+            width,
+            start,
+            n_bins,
+            left,
+            right,
+            output_chunk,
+            &previous_carry,
+            &overlap,
+        );
+        // output ++ carry is the whole call stream: previous carry + produced.
+        let mut full = output;
+        full.extend_from_slice(&carry);
+        produced.extend_from_slice(&full[previous_carry.len()..]);
+        previous_carry = carry;
+        overlap = new_overlap;
+        offset += part;
+    }
+    produced
+}
+
+fn shift_stream(stream: &[Complex<f64>], omega: f64) -> Vec<Complex<f64>> {
+    stream
+        .iter()
+        .enumerate()
+        .map(|(n, value)| {
+            let angle = omega * n as f64;
+            value * Complex::new(angle.cos(), angle.sin())
+        })
+        .collect()
+}
+
+/// Catmull-Rom resampling matching the GPU kernel, with zeros before index 0.
+fn cubic_resample(stream: &[Complex<f64>], rate: f64) -> Vec<Complex<f64>> {
+    let mut out = Vec::new();
+    let mut m = 0usize;
+    loop {
+        let position = m as f64 * rate;
+        if position >= stream.len() as f64 - 2.0 - 1e-3 {
+            break;
+        }
+        let j = position.floor();
+        let f = position - j;
+        let j = j as isize;
+        let tap = |index: isize| {
+            if index < 0 || index as usize >= stream.len() {
+                Complex::new(0.0, 0.0)
+            } else {
+                stream[index as usize]
+            }
+        };
+        let p0 = tap(j - 1);
+        let p1 = tap(j);
+        let p2 = tap(j + 1);
+        let p3 = tap(j + 2);
+        let f2 = f * f;
+        let f3 = f2 * f;
+        out.push(
+            0.5 * (p1 * 2.0
+                + (p2 - p0) * f
+                + (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * f2
+                + (p1 * 3.0 - p0 - p2 * 3.0 + p3) * f3),
+        );
+        m += 1;
+    }
+    out
+}
+
+fn assert_resampled_close(actual: &[f32], expected: &[Complex<f64>], label: &str) {
+    let actual_len = actual.len() / 2;
+    assert!(
+        actual_len <= expected.len(),
+        "{label}: {actual_len} emitted samples but only {} in the reference",
+        expected.len()
+    );
+    let mut worst = 0.0f64;
+    let mut worst_at = 0;
+    for (index, value) in expected.iter().take(actual_len).enumerate() {
+        let error = (actual[2 * index] as f64 - value.re)
+            .abs()
+            .max((actual[2 * index + 1] as f64 - value.im).abs());
+        if error > worst {
+            worst = error;
+            worst_at = index;
+        }
+    }
+    assert!(
+        worst < 5e-3,
+        "{label}: max error {worst:e} at resampled sample {worst_at}"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expected_resampled(
+    samples: &[f32],
+    width: usize,
+    start: usize,
+    n_bins: usize,
+    left: usize,
+    right: usize,
+    output_chunk: usize,
+    parts: &[usize],
+    omega: f64,
+    rate: f64,
+) -> Vec<Complex<f64>> {
+    let produced = reference_produced_stream(
+        &complex_f64(samples),
+        width,
+        start,
+        n_bins,
+        left,
+        right,
+        output_chunk,
+        parts,
+    );
+    let shifted = if omega == 0.0 {
+        produced
+    } else {
+        shift_stream(&produced, omega)
+    };
+    cubic_resample(&shifted, rate)
+}
+
+#[test]
+fn channelizer_resamples_the_output() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    // (width, start, n_bins, left, right, output_chunk, rows, omega, rate)
+    let configs = [
+        (
+            64usize, 10usize, 20usize, 7usize, 7usize, 16usize, 6usize, 0.0f64, 0.5f64,
+        ),
+        (128, 64, 40, 0, 0, 8, 8, 0.0, 1.3),
+        (50, 3, 17, 5, 4, 11, 10, 0.0, 2.5),
+        (96, 40, 9, 11, 12, 5, 8, 0.0, 0.75),
+        (64, 10, 20, 7, 7, 16, 6, 0.12, 0.5),
+        (96, 40, 9, 11, 12, 5, 8, -0.2, 1.7),
+        (40, 18, 9, 3, 2, 7, 4, 0.05, 0.999),
+    ];
+
+    for (width, start, n_bins, left, right, output_chunk, rows, omega, rate) in configs {
+        let samples = f32_samples(rows * width * 2);
+        let mut processor = Channelizer::new(
+            &device,
+            start,
+            n_bins,
+            left,
+            right,
+            output_chunk,
+            omega as f32,
+            rate,
+        )
+        .unwrap();
+        let actual = run_channelizer(&device, &queue, &mut processor, &samples, width, rows);
+        let expected = expected_resampled(
+            &samples,
+            width,
+            start,
+            n_bins,
+            left,
+            right,
+            output_chunk,
+            &[rows],
+            omega,
+            rate,
+        );
+        assert_resampled_close(
+            &actual,
+            &expected,
+            &format!("rate={rate} omega={omega} w={width} n={n_bins}"),
+        );
+    }
+}
+
+#[test]
+fn channelizer_resample_phase_continues_across_calls() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let (width, start, n_bins, left, right, output_chunk) =
+        (64usize, 10usize, 20usize, 7usize, 7usize, 16usize);
+    let rows = 10usize;
+    let parts = [4usize, 2, 4];
+    let (omega, rate) = (0.09f64, 0.7f64);
+
+    let samples = f32_samples(rows * width * 2);
+    let mut processor = Channelizer::new(
+        &device,
+        start,
+        n_bins,
+        left,
+        right,
+        output_chunk,
+        omega as f32,
+        rate,
+    )
+    .unwrap();
+
+    let mut combined = Vec::new();
+    let mut offset = 0usize;
+    for &part in &parts {
+        let call_samples = &samples[offset * width * 2..(offset + part) * width * 2];
+        let actual = run_channelizer(&device, &queue, &mut processor, call_samples, width, part);
+        combined.extend_from_slice(&actual);
+        offset += part;
+    }
+
+    let expected = expected_resampled(
+        &samples,
+        width,
+        start,
+        n_bins,
+        left,
+        right,
+        output_chunk,
+        &parts,
+        omega,
+        rate,
+    );
+    assert_resampled_close(&combined, &expected, "resampled calls");
+}
+
+#[test]
+fn channelizer_rejects_invalid_rates() {
+    let Some((device, _queue)) = setup() else {
+        return;
+    };
+    for rate in [0.0f64, -1.0, f64::NAN, f64::INFINITY] {
+        let err = Channelizer::new(&device, 0, 2, 0, 0, 8, 0.0, rate).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidParameter { name: "rate", .. }),
+            "rate {rate}: unexpected error {err}"
+        );
+    }
+}
+
+/// Two shifted, resampled calls recorded into one submission must each keep
+/// their own parameters and alternate the history buffers correctly.
+#[test]
+fn channelizer_resample_batches_multiple_calls_in_one_submission() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let (width, start, n_bins, left, right, output_chunk) =
+        (64usize, 10usize, 20usize, 7usize, 7usize, 16usize);
+    let rows = 10usize;
+    let parts = [4usize, 6];
+    let (omega, rate) = (0.09f64, 0.7f64);
+
+    let samples = f32_samples(rows * width * 2);
+    let mut processor = Channelizer::new(
+        &device,
+        start,
+        n_bins,
+        left,
+        right,
+        output_chunk,
+        omega as f32,
+        rate,
+    )
+    .unwrap();
+
+    let input = storage_buffer(&device, (rows * width * 8) as u64, "input");
+    queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
+    let scratch_size = processor.scratch_size(rows as u64);
+    let scratch0 = storage_buffer(&device, scratch_size, "scratch0");
+    let scratch1 = storage_buffer(&device, scratch_size, "scratch1");
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("batched resample"),
+    });
+    let mut outputs = Vec::new();
+    let mut offset = 0usize;
+    for &part in &parts {
+        let output_size = processor.output_size(part as u64);
+        let output = storage_buffer(&device, output_size.max(8), "output");
+        processor
+            .encode(
+                &device,
+                TypedBufferSlice::new(
+                    input.slice(
+                        offset as u64 * width as u64 * 8..(offset + part) as u64 * width as u64 * 8,
+                    ),
+                    [part as u64, width as u64, 1],
+                )
+                .unwrap(),
+                TypedBufferSlice::new(
+                    output.slice(..),
+                    [
+                        processor.output_chunks(part as u64),
+                        processor.output_chunk() as u64,
+                        1,
+                    ],
+                )
+                .unwrap(),
+                [scratch0.slice(..), scratch1.slice(..)],
+                &mut encoder,
+            )
+            .unwrap();
+        outputs.push((output, output_size));
+        offset += part;
+    }
+    submit(&device, &queue, encoder);
+
+    let mut combined = Vec::new();
+    for (output, size) in outputs {
+        let raw = read(&device, &queue, &output);
+        combined.extend_from_slice(bytemuck::cast_slice::<u8, f32>(&raw[..size as usize]));
+    }
+
+    let expected = expected_resampled(
+        &samples,
+        width,
+        start,
+        n_bins,
+        left,
+        right,
+        output_chunk,
+        &parts,
+        omega,
+        rate,
+    );
+    assert_resampled_close(&combined, &expected, "batched resampled calls");
 }

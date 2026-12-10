@@ -53,7 +53,8 @@
 //! channelizer selects a bin range, inverse-transforms it with an
 //! arbitrary-length Bluestein FFT, overlap-adds the rows, and repacks the
 //! result into fixed-size output chunks; it can also apply an optional
-//! construction-time frequency shift while producing the output.
+//! construction-time frequency shift and an optional cubic resampling rate
+//! while producing the output.
 //!
 //! [`RealStft`] and [`RealChannelizer`] are the real-signal counterparts: the
 //! former turns real samples into natural-order, one-sided complex spectra and

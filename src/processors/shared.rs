@@ -234,6 +234,237 @@ pub(crate) fn split_dispatch(workgroups: u64, maximum: u32) -> Result<(u32, u32)
     Ok((x as u32, y as u32))
 }
 
+/// Number of input samples of history retained by the cubic resampler.
+pub(crate) const RESAMPLE_HISTORY: u32 = 4;
+
+/// Safety margin, in input samples, kept between the last emitted output and
+/// the end of the available stream.
+pub(crate) const RESAMPLE_MARGIN: f64 = 1e-3;
+
+/// Per-call parameters for the cubic resampler.
+///
+/// The layout matches the WGSL `Params` struct in [`resample_shader`].
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct ResampleParams {
+    /// Starting phasor, `exp(j * phase)` of the frequency shift.
+    pub(crate) phasor: [f32; 2],
+    /// Fractional part of the first output position.
+    pub(crate) phi_f: f32,
+    /// Integer part of the first output position.
+    pub(crate) phi_i: i32,
+    /// Number of output samples to produce.
+    pub(crate) count: u32,
+    /// Number of new input samples available this call.
+    pub(crate) length: u32,
+}
+
+/// Fixed-point decomposition of the resampling period.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RateSplit {
+    /// Integer part of the period.
+    pub(crate) integer: u32,
+    /// Fractional part scaled by `2^32`.
+    pub(crate) step: u32,
+    /// Residual below one `step` unit.
+    pub(crate) residual: f32,
+}
+
+/// Validate a rate factor and split it for the GPU position computation.
+pub(crate) fn split_rate(rate: f64) -> Result<RateSplit> {
+    if !rate.is_finite() || rate <= 0.0 || rate >= f64::from(i32::MAX) {
+        return Err(Error::InvalidParameter {
+            name: "rate",
+            reason: "must be finite, positive, and less than 2^31",
+        });
+    }
+    let integer = rate.floor() as u32;
+    let fractional = rate - rate.floor();
+    let scaled = fractional * 4_294_967_296.0;
+    let floor = scaled.floor();
+    let step = (floor as u64 & 0xffff_ffff) as u32;
+    let residual = ((scaled - floor) / 4_294_967_296.0) as f32;
+    Ok(RateSplit {
+        integer,
+        step,
+        residual,
+    })
+}
+
+/// Number of output samples produced from `length` new input samples.
+///
+/// `phase` is the position, in input samples, of the next output relative to
+/// the first new input sample. Positions are emitted while they are at least
+/// [`RESAMPLE_MARGIN`] below `length - 2`, so the four-point cubic window stays
+/// inside the available input (see [`RESAMPLE_HISTORY`]).
+pub(crate) fn resampled_count(length: u64, rate: f64, phase: f64) -> u64 {
+    let limit = length as f64 - 2.0 - RESAMPLE_MARGIN;
+    if phase >= limit {
+        0
+    } else {
+        ((limit - phase) / rate).ceil().max(0.0) as u64
+    }
+}
+
+/// Conservative upper bound on [`resampled_count`] over all phases.
+pub(crate) fn max_resampled_count(length: u64, rate: f64) -> u64 {
+    if length == 0 {
+        0
+    } else {
+        ((length as f64 + 1.0) / rate).ceil().max(0.0) as u64
+    }
+}
+
+/// Render the cubic resampler kernel.
+///
+/// The kernel samples `stream` at positions `phi + m * rate` for
+/// `m < params.count`, using a Catmull-Rom cubic through four neighboring
+/// samples. `history_previous` holds the last [`RESAMPLE_HISTORY`] samples of
+/// earlier calls; `history_next` receives this call's tail.
+///
+/// When `complex` is true the samples are `vec2<f32>`; otherwise `f32`. When
+/// `shifted` is true (complex only) each new stream sample is first multiplied
+/// by `exp(j * omega * n)`, fusing the frequency shift into the resampler.
+pub(crate) fn resample_shader(
+    complex: bool,
+    shifted: bool,
+    rate: RateSplit,
+    shift_step: u32,
+    shift_residual: f32,
+    workgroup_size: u32,
+) -> String {
+    debug_assert!(!shifted || complex);
+    let sample = if complex { "vec2<f32>" } else { "f32" };
+    let (definitions, shift_tap) = if shifted {
+        (
+            format!(
+                r#"{cmul}
+
+fn ramp_phasor(m: u32) -> vec2<f32> {{
+    let product = SHIFT_STEP * m;
+    let cycles = fract(f32(product) * INV_2_32 + SHIFT_RESIDUAL * f32(m));
+    let angle = TAU * cycles;
+    return vec2<f32>(cos(angle), sin(angle));
+}}"#,
+                cmul = CMUL_WGSL,
+            ),
+            "return cmul(stream[g], cmul(params.phasor, ramp_phasor(g)));",
+        )
+    } else {
+        (String::new(), "return stream[g];")
+    };
+
+    format!(
+        r#"
+struct Params {{
+    phasor: vec2<f32>,
+    phi_f: f32,
+    phi_i: i32,
+    count: u32,
+    length: u32,
+}};
+
+@group(0) @binding(0) var<storage, read> stream: array<{sample}>;
+@group(0) @binding(1) var<storage, read> history_previous: array<{sample}>;
+@group(0) @binding(2) var<storage, read_write> history_next: array<{sample}>;
+@group(0) @binding(3) var<storage, read_write> resampled: array<{sample}>;
+@group(0) @binding(4) var<storage, read> params: Params;
+
+const HISTORY: u32 = {history}u;
+const RATE_INT: u32 = {rate_int}u;
+const RATE_STEP: u32 = {rate_step}u;
+const RATE_RESIDUAL: f32 = {rate_residual:?};
+// Separate fixed-point increment for the optional frequency-shift ramp.
+const SHIFT_STEP: u32 = {shift_step}u;
+const SHIFT_RESIDUAL: f32 = {shift_residual:?};
+const INV_2_32: f32 = 2.3283064365386963e-10;
+const TAU: f32 = 6.2831855;
+
+{definitions}
+
+// High and low 32-bit halves of `a * b`, which WGSL's 32-bit integers cannot
+// represent directly.
+fn mul_hi_lo(a: u32, b: u32) -> vec2<u32> {{
+    let a_lo = a & 0xffffu;
+    let a_hi = a >> 16u;
+    let b_lo = b & 0xffffu;
+    let b_hi = b >> 16u;
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+    let mid = (p0 >> 16u) + (p1 & 0xffffu) + (p2 & 0xffffu);
+    let lo = (p0 & 0xffffu) | (mid << 16u);
+    let hi = p3 + (p1 >> 16u) + (p2 >> 16u) + (mid >> 16u);
+    return vec2<u32>(hi, lo);
+}}
+
+fn tap(q: u32) -> {sample} {{
+    if (q < HISTORY) {{
+        return history_previous[q];
+    }}
+    let g = q - HISTORY;
+    {shift_tap}
+}}
+
+fn cubic(p0: {sample}, p1: {sample}, p2: {sample}, p3: {sample}, f: f32) -> {sample} {{
+    let f2 = f * f;
+    let f3 = f2 * f;
+    return 0.5 * (2.0 * p1
+        + (-p0 + p2) * f
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * f3);
+}}
+
+@compute @workgroup_size({workgroup_size}, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let m = gid.x;
+
+    if (m < params.count) {{
+        // Position = phi + m * rate, split into an exact integer part and a
+        // fractional part without accumulating an f32 phase.
+        let product = mul_hi_lo(m, RATE_STEP);
+        let position = params.phi_f + f32(product.y) * INV_2_32 + RATE_RESIDUAL * f32(m);
+        let carry = u32(position - fract(position));
+        let fraction = fract(position);
+        var index = u32(params.phi_i + i32(HISTORY)) + m * RATE_INT + product.x + carry;
+        index = clamp(index, 1u, params.length + 1u);
+
+        resampled[m] = cubic(
+            tap(index - 1u),
+            tap(index),
+            tap(index + 1u),
+            tap(index + 2u),
+            fraction,
+        );
+    }}
+
+    // Keep the tail for the next call's interpolation window.
+    if (m == 0u) {{
+        for (var k = 0u; k < HISTORY; k = k + 1u) {{
+            let g = i32(params.length) - i32(HISTORY) + i32(k);
+            if (g < 0) {{
+                history_next[k] = history_previous[u32(i32(HISTORY) + g)];
+            }} else {{
+                history_next[k] = tap(u32(g) + HISTORY);
+            }}
+        }}
+    }}
+}}
+"#,
+        sample = sample,
+        history = RESAMPLE_HISTORY,
+        rate_int = rate.integer,
+        rate_step = rate.step,
+        rate_residual = rate.residual,
+        shift_step = shift_step,
+        shift_residual = shift_residual,
+        definitions = definitions,
+        shift_tap = shift_tap,
+        workgroup_size = workgroup_size,
+    )
+}
+
 /// Create a buffer initialized from raw bytes.
 pub(crate) fn storage_buffer(
     device: &wgpu::Device,

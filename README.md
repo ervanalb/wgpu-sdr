@@ -135,9 +135,9 @@ processors between calls:
 Converts a stream of complex spectra (typically the STFT output) back to a
 complex time-domain signal at a reduced rate. Construction parameters are the
 selected bin range `start_bin..start_bin + N`, left/right zero padding `L` and
-`R`, the output row length `M`, and an optional frequency shift `omega`
-(radians per output sample); the synthesis transform length `K = L + N + R`
-must be even.
+`R`, the output row length `M`, an optional frequency shift `omega` (radians
+per output sample), and an optional resampling period `rate`; the synthesis
+transform length `K = L + N + R` must be even.
 
 For each input row the processor:
 
@@ -174,9 +174,16 @@ call and evaluates the ramp with a fixed-point cycle increment, so no `f32`
 phasor is accumulated sample by sample. There is no total stream-length limit
 and no cross-call drift. Passing `omega = 0` compiles the shift out.
 
-The persistent overlap-add, remainder, and shift-phase state live in
-processor-owned buffers; `Channelizer::reset_state` starts a new stream.
-Because the remainder changes `output_chunks`, query
+When `rate != 1`, the shifted stream is then cubic-resampled (Catmull-Rom) at
+positions `m * rate`, raising the rate for `rate < 1` and lowering it for
+`rate > 1`. The CPU retains the `f64` position of the next output and a small
+tail of stream samples so cubic windows cross call boundaries; the kernel
+computes each position with a split 64-bit multiply, avoiding `f32` position
+accumulation. Passing `rate = 1` compiles this stage out.
+
+The persistent overlap-add, remainder, shift-phase, and resampling state live
+in processor-owned buffers; `Channelizer::reset_state` starts a new stream.
+Because the remainder and resampling phase change `output_chunks`, query
 `Channelizer::output_size(rows)` (or `output_chunks(rows)`) immediately before
 `encode`.
 
@@ -222,6 +229,12 @@ least 3 (so `K >= 4`). The selected bins are placed at `left_pad` in the
 one-sided spectrum, zero-padded, extended to the full Hermitian spectrum, and
 inverse transformed with a length-`S - 1` complex inverse FFT. The number of
 input rows per call must be even.
+
+An optional `rate` cubic-resamples (Catmull-Rom) the real output at positions
+`m * rate` before repacking: `rate > 1` lowers the output rate and `rate < 1`
+raises it, and `rate = 1` compiles the stage out. The `f64` position and a
+small sample history are retained across calls so interpolation windows cross
+call boundaries.
 
 | buffer  | shape | usage |
 |---------|-------|-------|
