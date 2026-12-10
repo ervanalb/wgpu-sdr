@@ -47,8 +47,8 @@
 //! by the processor and is not part of the `encode` signature.
 //!
 //! Three processors are included: [`Stft`], [`ReassignedSpectrogram`], and
-//! [`Channelizer`]. They share framing, overlap state, input normalization,
-//! and GPU plumbing. The reassigned variant computes two extra FFTs and emits
+//! [`Channelizer`]. They share FFT stage rendering, input readers, and GPU
+//! plumbing. The reassigned variant computes two extra FFTs and emits
 //! `[power, time adjustment, frequency adjustment]` cells; the channelizer
 //! selects a bin range, inverse-transforms it with an arbitrary-length
 //! Bluestein FFT, overlap-adds the rows, and repacks the result into fixed-size

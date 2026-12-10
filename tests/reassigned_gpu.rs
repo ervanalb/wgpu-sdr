@@ -91,7 +91,7 @@ fn tone_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: u
     );
     queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
     let output = storage_buffer(device, processor.output_size(chunks as u64), "output");
-    let scratch = storage_buffer(device, processor.scratch_size(chunks as u64), "scratch");
+    let scratch = scratch_buffers(device, processor.scratch_size(chunks as u64), 4, "scratch");
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("reassigned tone"),
@@ -105,7 +105,7 @@ fn tone_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: u
                 [2 * chunks as u64, chunk as u64, 1],
             )
             .unwrap(),
-            scratch.slice(..),
+            scratch_slices(&scratch),
             &mut encoder,
         )
         .unwrap();
@@ -209,7 +209,7 @@ fn state_continuation<T>(
         processor.output_size((chunks - split) as u64),
         "output2",
     );
-    let scratch = storage_buffer(device, processor.scratch_size(chunks as u64), "scratch");
+    let scratch = scratch_buffers(device, processor.scratch_size(chunks as u64), 4, "scratch");
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("reassigned part 1"),
@@ -227,7 +227,7 @@ fn state_continuation<T>(
                 [2 * split as u64, chunk as u64, 1],
             )
             .unwrap(),
-            scratch.slice(..),
+            scratch_slices(&scratch),
             &mut encoder,
         )
         .unwrap();
@@ -250,7 +250,7 @@ fn state_continuation<T>(
                 [2 * remaining, chunk as u64, 1],
             )
             .unwrap(),
-            scratch.slice(..),
+            scratch_slices(&scratch),
             &mut encoder,
         )
         .unwrap();
@@ -283,7 +283,7 @@ fn reassigned_reset_state_starts_a_new_stream() {
     );
     queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
     let output = storage_buffer(&device, processor.output_size(chunks as u64), "output");
-    let scratch = storage_buffer(&device, processor.scratch_size(chunks as u64), "scratch");
+    let scratch = scratch_buffers(&device, processor.scratch_size(chunks as u64), 4, "scratch");
 
     // Warm the overlap state with one run, then clear it and run again.
     for reset in [false, true] {
@@ -302,7 +302,7 @@ fn reassigned_reset_state_starts_a_new_stream() {
                     [2 * chunks as u64, chunk as u64, 1],
                 )
                 .unwrap(),
-                scratch.slice(..),
+                scratch_slices(&scratch),
                 &mut encoder,
             )
             .unwrap();
@@ -328,7 +328,7 @@ fn reassigned_does_not_mutate_the_input() {
     let input = storage_buffer(&device, bytes.len() as u64, "input");
     queue.write_buffer(&input, 0, &bytes);
     let output = storage_buffer(&device, processor.output_size(chunks as u64), "output");
-    let scratch = storage_buffer(&device, processor.scratch_size(chunks as u64), "scratch");
+    let scratch = scratch_buffers(&device, processor.scratch_size(chunks as u64), 4, "scratch");
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("reassigned input immutability"),
@@ -342,7 +342,7 @@ fn reassigned_does_not_mutate_the_input() {
                 [2 * chunks as u64, chunk as u64, 1],
             )
             .unwrap(),
-            scratch.slice(..),
+            scratch_slices(&scratch),
             &mut encoder,
         )
         .unwrap();
@@ -368,14 +368,14 @@ fn reassigned_validates_slices() {
     let input = storage_buffer(&device, chunk_bytes, "input");
     // Two extra bytes let the misalignment check use the same buffer.
     let output = storage_buffer(&device, output_size + 2, "output");
-    let scratch = storage_buffer(&device, scratch_size, "scratch");
+    let scratch = scratch_buffers(&device, scratch_size, 4, "scratch");
 
     let input_shape = [1, 64, 1];
     let output_shape = [2, 64, 1];
 
     let encode = |input: TypedBufferSlice<'_, Complex<f32>>,
                   output: TypedBufferSlice<'_, ReassignedBin>,
-                  scratch: wgpu::BufferSlice<'_>| {
+                  scratch: [wgpu::BufferSlice<'_>; 4]| {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("validation"),
         });
@@ -394,7 +394,7 @@ fn reassigned_validates_slices() {
     let err = encode(
         TypedBufferSlice::new(input.slice(..), [chunk_bytes / 8, 1, 1]).unwrap(),
         TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
-        scratch.slice(..),
+        scratch_slices(&scratch),
     )
     .unwrap_err();
     assert!(
@@ -405,7 +405,7 @@ fn reassigned_validates_slices() {
     let err = encode(
         TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
         TypedBufferSlice::new(output.slice(0..output_size), [output_size / 12, 1, 1]).unwrap(),
-        scratch.slice(..),
+        scratch_slices(&scratch),
     )
     .unwrap_err();
     assert!(
@@ -416,14 +416,19 @@ fn reassigned_validates_slices() {
     let err = encode(
         TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
         TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
-        scratch.slice(0..scratch_size - 4),
+        [
+            scratch[0].slice(0..scratch_size - 4),
+            scratch[1].slice(..),
+            scratch[2].slice(..),
+            scratch[3].slice(..),
+        ],
     )
     .unwrap_err();
     assert!(
         matches!(
             err,
             Error::BufferSliceTooSmall {
-                name: "scratch",
+                name: "scratch[0]",
                 ..
             }
         ),
@@ -434,7 +439,7 @@ fn reassigned_validates_slices() {
     let err = encode(
         TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
         TypedBufferSlice::new(output.slice(2..2 + output_size), output_shape).unwrap(),
-        scratch.slice(..),
+        scratch_slices(&scratch),
     )
     .unwrap_err();
     assert!(
@@ -451,11 +456,28 @@ fn reassigned_validates_slices() {
     let err = encode(
         TypedBufferSlice::new(unstorable.slice(..), input_shape).unwrap(),
         TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
-        scratch.slice(..),
+        scratch_slices(&scratch),
     )
     .unwrap_err();
     assert!(
         matches!(err, Error::MissingBufferUsage { name: "input", .. }),
+        "unexpected error: {err}"
+    );
+
+    // Scratch buffers must be distinct.
+    let err = encode(
+        TypedBufferSlice::new(input.slice(..), input_shape).unwrap(),
+        TypedBufferSlice::new(output.slice(0..output_size), output_shape).unwrap(),
+        [
+            scratch[0].slice(..),
+            scratch[0].slice(..),
+            scratch[2].slice(..),
+            scratch[3].slice(..),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::ScratchBuffersAlias),
         "unexpected error: {err}"
     );
 }
@@ -483,7 +505,7 @@ fn reassigned_impulse_time_lands_on_the_impulse() {
         );
         queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
         let output = storage_buffer(&device, processor.output_size(chunks as u64), "output");
-        let scratch = storage_buffer(&device, processor.scratch_size(chunks as u64), "scratch");
+        let scratch = scratch_buffers(&device, processor.scratch_size(chunks as u64), 4, "scratch");
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("reassigned impulse"),
@@ -497,7 +519,7 @@ fn reassigned_impulse_time_lands_on_the_impulse() {
                     [2 * chunks as u64, chunk as u64, 1],
                 )
                 .unwrap(),
-                scratch.slice(..),
+                scratch_slices(&scratch),
                 &mut encoder,
             )
             .unwrap();
@@ -565,7 +587,7 @@ fn reassigned_power_matches_stft() {
 
     let processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
     let output = storage_buffer(&device, processor.output_size(chunks as u64), "output");
-    let scratch = storage_buffer(&device, processor.scratch_size(chunks as u64), "scratch");
+    let scratch = scratch_buffers(&device, processor.scratch_size(chunks as u64), 4, "scratch");
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("reassigned power"),
     });
@@ -578,7 +600,7 @@ fn reassigned_power_matches_stft() {
                 [2 * chunks as u64, chunk as u64, 1],
             )
             .unwrap(),
-            scratch.slice(..),
+            scratch_slices(&scratch),
             &mut encoder,
         )
         .unwrap();

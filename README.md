@@ -118,16 +118,17 @@ frequency `(m - chunk_size / 2) * 2 pi / chunk_size` radians per sample. Cells
 whose windowed component is zero get zero adjustments.
 
 The first two FFT chains write auxiliary spectra; the third fuses the combine
-pass into its final stage and writes the output cells. The caller's output
-buffer doubles as one side of the FFT ping-pong and is fully overwritten.
-Scratch is always non-zero and may be shared with other processors between
-calls:
+pass into its final stage and writes the output cells. Scratch consists of four
+spectrum-sized buffers: two FFT work buffers and the windowed and time-ramped
+auxiliary spectra. The output buffer is written only by the combine pass.
+Scratch is never read before being written and may be shared with other
+processors between calls:
 
 | buffer  | shape | bytes |
 |---------|-------|-------|
 | input   | `[n, chunk_size, 1]` | `n * chunk_size * sample_bytes` |
 | output  | `[2 * n, chunk_size, 1]` | `2 * n * chunk_size * 12` |
-| scratch | raw | `ReassignedSpectrogram::scratch_size(n)` |
+| scratch | four distinct buffers, each `ReassignedSpectrogram::scratch_size(n)` |
 
 ### Channelizer — `Channelizer`
 

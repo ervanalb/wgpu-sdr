@@ -47,6 +47,23 @@ pub fn storage_buffer(device: &wgpu::Device, size: u64, label: &str) -> wgpu::Bu
     })
 }
 
+/// Allocate `count` distinct scratch buffers of `size` bytes each.
+pub fn scratch_buffers(
+    device: &wgpu::Device,
+    size: u64,
+    count: usize,
+    label: &str,
+) -> Vec<wgpu::Buffer> {
+    (0..count)
+        .map(|index| storage_buffer(device, size, &format!("{label} {index}")))
+        .collect()
+}
+
+/// Full slices of the four scratch buffers expected by `ReassignedSpectrogram`.
+pub fn scratch_slices(scratch: &[wgpu::Buffer]) -> [wgpu::BufferSlice<'_>; 4] {
+    std::array::from_fn(|index| scratch[index].slice(..))
+}
+
 pub fn read(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Vec<u8> {
     let size = buffer.size();
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -242,9 +259,10 @@ pub fn check_reassigned<T>(
         processor.output_size(chunks as u64),
         "reassigned output",
     );
-    let scratch = storage_buffer(
+    let scratch = scratch_buffers(
         device,
         processor.scratch_size(chunks as u64),
+        4,
         "reassigned scratch",
     );
 
@@ -261,7 +279,7 @@ pub fn check_reassigned<T>(
                 [2 * chunks as u64, chunk as u64, 1],
             )
             .expect("output shape"),
-            scratch.slice(..),
+            scratch_slices(&scratch),
             &mut encoder,
         )
         .expect("encode");

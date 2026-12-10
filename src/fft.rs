@@ -180,7 +180,6 @@ impl FftDirection {
 pub struct BluesteinPlan {
     n: u32,
     m: u32,
-    direction: FftDirection,
     fft: FftPlan,
     pre_chirp: Vec<f32>,
     post_chirp: Vec<f32>,
@@ -257,7 +256,6 @@ impl BluesteinPlan {
         Ok(Self {
             n: n_u32,
             m: m_u32,
-            direction,
             fft,
             pre_chirp,
             post_chirp,
@@ -273,11 +271,6 @@ impl BluesteinPlan {
     /// Convolution length `m`, a power of two.
     pub const fn m(&self) -> u32 {
         self.m
-    }
-
-    /// Transform direction.
-    pub const fn direction(&self) -> FftDirection {
-        self.direction
     }
 
     /// Power-of-two plan for the internal `m`-point FFTs.

@@ -88,6 +88,7 @@ use num_complex::Complex;
 
 use crate::error::{Error, Result};
 use crate::fft::{BluesteinPlan, FftDirection};
+use crate::kernels::CMUL_WGSL;
 use crate::slice::TypedBufferSlice;
 
 use super::shared::{self, COMPLEX_F32_BYTES, WORKGROUP_SIZE};
@@ -100,15 +101,10 @@ use super::shared::{self, COMPLEX_F32_BYTES, WORKGROUP_SIZE};
 /// [processor conventions](crate::processors) for the shared API shape.
 #[derive(Debug)]
 pub struct Channelizer {
-    start_bin: u32,
-    n_bins: u32,
-    left_pad: u32,
-    right_pad: u32,
     /// First bin after the selected range (`start_bin + n_bins`).
     end_bin: u32,
     /// Synthesis transform length `L + N + R`.
     length: u32,
-    half_length: u32,
     output_chunk: u32,
     /// Power-of-two convolution length used by Bluestein's algorithm.
     padded_fft_length: u32,
@@ -170,10 +166,6 @@ impl Channelizer {
             name: "left_pad",
             reason: "must fit in 32 bits",
         })?;
-        let right_u32 = u32::try_from(right_pad).map_err(|_| Error::InvalidParameter {
-            name: "right_pad",
-            reason: "must fit in 32 bits",
-        })?;
         let output_chunk = u32::try_from(output_chunk).map_err(|_| Error::InvalidParameter {
             name: "output_chunk",
             reason: "must fit in 32 bits",
@@ -196,16 +188,15 @@ impl Channelizer {
             .ok_or(Error::AddressOverflow {
                 what: "channelizer transform length",
             })?;
-        if length_usize < 2 || !length_usize.is_multiple_of(2) {
+        if !length_usize.is_multiple_of(2) {
             return Err(Error::InvalidParameter {
                 name: "left_pad + n_bins + right_pad",
-                reason: "must be an even number of at least 2",
+                reason: "must be even",
             });
         }
 
         let plan = BluesteinPlan::new(length_usize, FftDirection::Inverse)?;
         let length = plan.n();
-        let half_length = length / 2;
         let padded_fft_length = plan.m();
 
         let limits = shared::device_limits(device, plan.fft_plan(), padded_fft_length)?;
@@ -277,7 +268,7 @@ impl Channelizer {
         let fft_layout = shared::create_bind_group_layout(
             device,
             "wgpu-sdr channelizer fft bind group layout",
-            &[read, write, read, read, write],
+            &[read, write, read],
         );
         let multiply_layout = shared::create_bind_group_layout(
             device,
@@ -360,13 +351,8 @@ impl Channelizer {
         );
 
         Ok(Self {
-            start_bin: start_bin_u32,
-            n_bins: n_bins_u32,
-            left_pad: left_u32,
-            right_pad: right_u32,
             end_bin,
             length,
-            half_length,
             output_chunk,
             padded_fft_length,
             pre_chirp,
@@ -393,32 +379,6 @@ impl Channelizer {
         })
     }
 
-    /// Synthesis transform length `K = left_pad + n_bins + right_pad`.
-    pub fn transform_length(&self) -> u32 {
-        self.length
-    }
-
-    /// Power-of-two convolution length used internally by Bluestein's
-    /// algorithm.
-    pub fn padded_fft_length(&self) -> u32 {
-        self.padded_fft_length
-    }
-
-    /// Selected bin range `[start_bin, end_bin)`.
-    pub fn bin_range(&self) -> (u32, u32) {
-        (self.start_bin, self.end_bin)
-    }
-
-    /// Number of selected bins `N`.
-    pub fn selected_bins(&self) -> u32 {
-        self.n_bins
-    }
-
-    /// Left and right zero padding `(L, R)`.
-    pub fn padding(&self) -> (u32, u32) {
-        (self.left_pad, self.right_pad)
-    }
-
     /// Output row length `M`.
     pub fn output_chunk(&self) -> u32 {
         self.output_chunk
@@ -427,9 +387,8 @@ impl Channelizer {
     /// Number of full output rows produced by `input_rows` input rows.
     ///
     /// `input_rows` must be even. Every pair of rows produces one
-    /// `transform_length()`-sample chunk, so `M == transform_length()` yields
-    /// exactly `input_rows / 2` output rows. Accounts for the persistent
-    /// remainder from earlier calls.
+    /// `K`-sample chunk, so `M == K` yields exactly `input_rows / 2` output
+    /// rows. Accounts for the persistent remainder from earlier calls.
     pub fn output_chunks(&self, input_rows: u64) -> u64 {
         let produced = (input_rows / 2).saturating_mul(u64::from(self.length));
         let total = u64::from(self.carry_len.get()).saturating_add(produced);
@@ -543,11 +502,11 @@ impl Channelizer {
         let input_samples = rows.checked_mul(width).ok_or(Error::AddressOverflow {
             what: "input sample count",
         })?;
-        let region_bytes = rows
+        let scratch_bytes = rows
             .checked_mul(u64::from(self.padded_fft_length))
             .and_then(|count| count.checked_mul(COMPLEX_F32_BYTES))
             .ok_or(Error::AddressOverflow {
-                what: "scratch region byte length",
+                what: "scratch byte length",
             })?;
         let required_output = expected_chunks
             .checked_mul(u64::from(self.output_chunk))
@@ -561,7 +520,7 @@ impl Channelizer {
             return Err(Error::ScratchBuffersAlias);
         }
         for (name, slice) in [("scratch[0]", &scratch[0]), ("scratch[1]", &scratch[1])] {
-            self.check_bindable(name, slice, region_bytes)?;
+            self.check_bindable(name, slice, scratch_bytes)?;
             if !slice
                 .buffer()
                 .usage()
@@ -573,10 +532,10 @@ impl Channelizer {
                     actual: slice.buffer().usage(),
                 });
             }
-            if slice.size() < region_bytes {
+            if slice.size() < scratch_bytes {
                 return Err(Error::BufferSliceTooSmall {
                     name,
-                    required: region_bytes,
+                    required: scratch_bytes,
                     actual: slice.size(),
                 });
             }
@@ -631,15 +590,18 @@ impl Channelizer {
         }
 
         let input_binding = shared::bind_slice(&input, input_bytes);
-        let regions = [
-            shared::bind_slice(&scratch[0], region_bytes),
-            shared::bind_slice(&scratch[1], region_bytes),
+        let scratch_bindings = [
+            shared::bind_slice(&scratch[0], scratch_bytes),
+            shared::bind_slice(&scratch[1], scratch_bytes),
         ];
         let rows_u32 = rows as u32;
         let pairs_u32 = pairs as u32;
         let widest = self.padded_fft_length.div_ceil(WORKGROUP_SIZE);
+        // An alternating chain of `s` stages starting in buffer `r` ends in
+        // `r ^ (s % 2)`. The prepare pass writes buffer 0; the multiply writes
+        // the other buffer; the second chain therefore always ends in buffer 1.
+        let first_result = self.fft_stages.len() % 2;
 
-        let stream_region;
         let next_overlap = 1 - self.overlap_active.get();
 
         {
@@ -648,7 +610,7 @@ impl Channelizer {
                 timestamp_writes: None,
             });
 
-            // Select bins, unshift, pre-chirp, and zero-pad.
+            // Select bins, unshift, pre-chirp, and zero-pad into buffer 0.
             let prepare = self.bind_group(
                 device,
                 &self.prepare_layout,
@@ -656,65 +618,64 @@ impl Channelizer {
                 &[
                     wgpu::BindingResource::Buffer(input_binding),
                     self.pre_chirp.as_entire_binding(),
-                    wgpu::BindingResource::Buffer(regions[0].clone()),
+                    wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
                 ],
             );
             pass.set_pipeline(&self.prepare_pipeline);
             pass.set_bind_group(0, &prepare, &[]);
             pass.dispatch_workgroups(widest, rows_u32, 1);
 
-            // First power-of-two convolution FFT.
-            let first = self.dispatch_fft_chain(&mut pass, device, &regions, 0, rows_u32);
-            let multiplied = 1 - first;
+            // First power-of-two convolution FFT, starting in buffer 0.
+            self.dispatch_fft_chain(&mut pass, device, &scratch_bindings, 0, rows_u32);
+            let multiplied = 1 - first_result;
             let multiply = self.bind_group(
                 device,
                 &self.multiply_layout,
                 "wgpu-sdr channelizer multiply",
                 &[
-                    wgpu::BindingResource::Buffer(regions[first].clone()),
+                    wgpu::BindingResource::Buffer(scratch_bindings[first_result].clone()),
                     self.kernel_fft.as_entire_binding(),
-                    wgpu::BindingResource::Buffer(regions[multiplied].clone()),
+                    wgpu::BindingResource::Buffer(scratch_bindings[multiplied].clone()),
                 ],
             );
             pass.set_pipeline(&self.multiply_pipeline);
             pass.set_bind_group(0, &multiply, &[]);
             pass.dispatch_workgroups(widest, rows_u32, 1);
 
-            // Second FFT, then post-chirp and extract the K time samples.
-            let second = self.dispatch_fft_chain(&mut pass, device, &regions, multiplied, rows_u32);
-            let time_region = 1 - second;
+            // Second FFT, then post-chirp and extract the K time samples into
+            // buffer 0.
+            self.dispatch_fft_chain(&mut pass, device, &scratch_bindings, multiplied, rows_u32);
             let postprocess = self.bind_group(
                 device,
                 &self.postprocess_layout,
                 "wgpu-sdr channelizer postprocess",
                 &[
-                    wgpu::BindingResource::Buffer(regions[second].clone()),
+                    wgpu::BindingResource::Buffer(scratch_bindings[1].clone()),
                     self.post_chirp.as_entire_binding(),
-                    wgpu::BindingResource::Buffer(regions[time_region].clone()),
+                    wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
                 ],
             );
             pass.set_pipeline(&self.postprocess_pipeline);
             pass.set_bind_group(0, &postprocess, &[]);
             pass.dispatch_workgroups(self.length.div_ceil(WORKGROUP_SIZE), rows_u32, 1);
 
-            // Pairwise 50% overlap-add. Each pair emits one K-sample chunk;
-            // the last pair writes the next call's state into the other
-            // ping-pong buffer.
-            stream_region = 1 - time_region;
+            // Pairwise 50% overlap-add from the time rows in buffer 0 into the
+            // stream in buffer 1. The last pair writes the next call's state
+            // into the other ping-pong buffer.
             let overlap = self.bind_group(
                 device,
                 &self.overlap_layout,
                 "wgpu-sdr channelizer overlap",
                 &[
-                    wgpu::BindingResource::Buffer(regions[time_region].clone()),
-                    wgpu::BindingResource::Buffer(regions[stream_region].clone()),
+                    wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
+                    wgpu::BindingResource::Buffer(scratch_bindings[1].clone()),
                     self.overlap[self.overlap_active.get()].as_entire_binding(),
                     self.overlap[next_overlap].as_entire_binding(),
                 ],
             );
             pass.set_pipeline(&self.overlap_pipeline);
             pass.set_bind_group(0, &overlap, &[]);
-            pass.dispatch_workgroups(self.half_length.div_ceil(WORKGROUP_SIZE), pairs_u32, 1);
+            pass.dispatch_workgroups((self.length / 2).div_ceil(WORKGROUP_SIZE), pairs_u32, 1);
         }
         self.overlap_active.set(next_overlap);
 
@@ -723,7 +684,7 @@ impl Channelizer {
         // old remainder stays in place and the stream is appended after it.
         // Otherwise the old remainder is copied into the first output row
         // before the remainder buffer is overwritten.
-        let stream_source = &scratch[stream_region];
+        let stream_source = &scratch[1];
         let stream_offset = stream_source.offset();
         let carried = u64::from(self.carry_len.get());
         let produced = pairs.saturating_mul(u64::from(self.length));
@@ -786,16 +747,15 @@ impl Channelizer {
         Ok(())
     }
 
-    /// Dispatch every stage of the power-of-two FFT starting in `start` and
-    /// return the region holding the result.
+    /// Dispatch every stage of the power-of-two FFT starting in `start`.
     fn dispatch_fft_chain(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
         device: &wgpu::Device,
-        regions: &[wgpu::BufferBinding<'_>; 2],
+        buffers: &[wgpu::BufferBinding<'_>; 2],
         start: usize,
         rows: u32,
-    ) -> usize {
+    ) {
         let mut source = start;
         for stage in &self.fft_stages {
             let destination = 1 - source;
@@ -804,13 +764,9 @@ impl Channelizer {
                 &self.fft_layout,
                 "wgpu-sdr channelizer fft",
                 &[
-                    wgpu::BindingResource::Buffer(regions[source].clone()),
-                    wgpu::BindingResource::Buffer(regions[destination].clone()),
+                    wgpu::BindingResource::Buffer(buffers[source].clone()),
+                    wgpu::BindingResource::Buffer(buffers[destination].clone()),
                     self.twiddles.as_entire_binding(),
-                    // The plain stage does not read these two, but its bind
-                    // group layout still declares them.
-                    self.pre_chirp.as_entire_binding(),
-                    self.overlap[self.overlap_active.get()].as_entire_binding(),
                 ],
             );
             pass.set_pipeline(&stage.pipeline);
@@ -818,7 +774,6 @@ impl Channelizer {
             pass.dispatch_workgroups(stage.workgroups, rows, 1);
             source = destination;
         }
-        source
     }
 
     fn bind_group(
@@ -899,6 +854,8 @@ const LEFT: u32 = {left}u;
 const BIN_COUNT: u32 = {n_bins}u;
 const START: u32 = {start}u;
 
+{cmul}
+
 @compute @workgroup_size({workgroup_size}, 1, 1)
 fn main(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -918,15 +875,13 @@ fn main(
     let padded_index = (index + HALF) % K;
     var value = vec2<f32>(0.0, 0.0);
     if (padded_index >= LEFT && padded_index < LEFT + BIN_COUNT) {{
+        // `input` is [rows, width, 1] and `groups.y` is the row count.
         let row_stride = arrayLength(&input) / groups.y;
         let bin = START + (padded_index - LEFT);
         value = input[row * row_stride + bin];
     }}
     let chirp = pre_chirp[index];
-    prepared[out_base + index] = vec2<f32>(
-        value.x * chirp.x - value.y * chirp.y,
-        value.x * chirp.y + value.y * chirp.x,
-    );
+    prepared[out_base + index] = cmul(value, chirp);
 }}
 "#,
         k = k,
@@ -935,6 +890,7 @@ fn main(
         left = left,
         n_bins = n_bins,
         start = start,
+        cmul = CMUL_WGSL,
         workgroup_size = WORKGROUP_SIZE,
     )
 }
@@ -949,6 +905,8 @@ fn multiply_shader(padded: u32) -> String {
 
 const PADDED: u32 = {padded}u;
 
+{cmul}
+
 @compute @workgroup_size({workgroup_size}, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let index = gid.x;
@@ -956,14 +914,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     if (index >= PADDED) {{ return; }}
 
     let position = row * PADDED + index;
-    let a = spectrum[position];
-    let b = kernel[index];
-    let real = a.x * b.x - a.y * b.y;
-    let imaginary = a.x * b.y + a.y * b.x;
-    result[position] = vec2<f32>(real, -imaginary);
+    let product = cmul(spectrum[position], kernel[index]);
+    result[position] = vec2<f32>(product.x, -product.y);
 }}
 "#,
         padded = padded,
+        cmul = CMUL_WGSL,
         workgroup_size = WORKGROUP_SIZE,
     )
 }
@@ -979,6 +935,8 @@ fn postprocess_shader(k: u32, padded: u32) -> String {
 const K: u32 = {k}u;
 const PADDED: u32 = {padded}u;
 
+{cmul}
+
 @compute @workgroup_size({workgroup_size}, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let index = gid.x;
@@ -986,14 +944,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     if (index >= K) {{ return; }}
 
     let value = spectrum[row * PADDED + index];
-    let chirp = post_chirp[index];
-    let real = value.x * chirp.x + value.y * chirp.y;
-    let imaginary = value.x * chirp.y - value.y * chirp.x;
-    output[row * K + index] = vec2<f32>(real, imaginary);
+    // conj(value) * post_chirp
+    let conjugated = vec2<f32>(value.x, -value.y);
+    output[row * K + index] = cmul(conjugated, post_chirp[index]);
 }}
 "#,
         k = k,
         padded = padded,
+        cmul = CMUL_WGSL,
         workgroup_size = WORKGROUP_SIZE,
     )
 }
@@ -1100,7 +1058,12 @@ mod tests {
             validate(&overlap_shader(k as u32));
 
             for stage in plan.fft_plan().stages() {
-                validate(&shared::plain_stage_shader(padded, stage));
+                validate(&crate::kernels::render_plain_stage(
+                    stage.radix,
+                    padded,
+                    WORKGROUP_SIZE,
+                    stage.p,
+                ));
             }
         }
     }

@@ -50,11 +50,10 @@
 //! is retained for the next call. Call
 //! [`ReassignedSpectrogram::reset_state`] to start a new stream.
 //!
-//! Scratch holds one working spectrum in addition to the two auxiliary
-//! spectra needed by the final combine pass. The caller's output buffer is
-//! large enough (three `f32`s per cell versus two for a complex spectrum) to
-//! serve as the other side of the FFT ping-pong; it is overwritten with the
-//! final cells by the combine pass. Scratch is therefore always non-zero, even
+//! Scratch consists of four spectrum-sized buffers: two FFT work buffers and
+//! the windowed and time-ramped auxiliary spectra read by the combine pass.
+//! All four must be distinct; the caller's output buffer is written only by
+//! the combine pass. Scratch is therefore always non-zero, even
 //! for a single-stage transform, and is dead after a call.
 //!
 //! # Output layout
@@ -148,12 +147,17 @@ fn store_reassigned(frame: u32, index: u32, value: vec2<f32>) {
 ///     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
 ///     mapped_at_creation: false,
 /// });
-/// let scratch = device.create_buffer(&wgpu::BufferDescriptor {
-///     label: Some("reassigned scratch"),
-///     size: processor.scratch_size(chunks as u64),
-///     usage: wgpu::BufferUsages::STORAGE,
-///     mapped_at_creation: false,
-/// });
+/// let scratch_size = processor.scratch_size(chunks as u64);
+/// let scratch: Vec<wgpu::Buffer> = (0..4)
+///     .map(|_| {
+///         device.create_buffer(&wgpu::BufferDescriptor {
+///             label: Some("reassigned scratch"),
+///             size: scratch_size,
+///             usage: wgpu::BufferUsages::STORAGE,
+///             mapped_at_creation: false,
+///         })
+///     })
+///     .collect();
 ///
 /// let mut encoder = device.create_command_encoder(&Default::default());
 /// processor.encode(
@@ -163,7 +167,12 @@ fn store_reassigned(frame: u32, index: u32, value: vec2<f32>) {
 ///         output.slice(..),
 ///         [2 * chunks as u64, 512, 1],
 ///     )?,
-///     scratch.slice(..),
+///     [
+///         scratch[0].slice(..),
+///         scratch[1].slice(..),
+///         scratch[2].slice(..),
+///         scratch[3].slice(..),
+///     ],
 ///     &mut encoder,
 /// )?;
 /// queue.submit([encoder.finish()]);
@@ -339,16 +348,13 @@ impl<T> ReassignedSpectrogram<T> {
             .saturating_mul(REASSIGNED_BIN_BYTES)
     }
 
-    /// Scratch bytes required to process `input_chunks` chunks of input.
+    /// Scratch bytes required for **each** of the four scratch buffers.
     ///
-    /// Scratch stores the two auxiliary spectra read by the combine pass and,
-    /// when the plan has more than one stage, one working spectrum for the FFT
-    /// ping-pong. The caller's output buffer serves as the other ping-pong
-    /// side. Scratch is always non-zero and is never read before being
-    /// written.
+    /// `encode` expects two FFT work buffers followed by the windowed and
+    /// time-ramped auxiliary spectra, each of this size (one spectrum). The
+    /// size is always non-zero and scratch is never read before being written.
     pub fn scratch_size(&self, input_chunks: u64) -> u64 {
-        let spectrum = spectrum_bytes(input_chunks, u64::from(self.chunk_size));
-        align_up(spectrum, self.buffer_alignment).saturating_mul(self.regions())
+        spectrum_bytes(input_chunks, u64::from(self.chunk_size))
     }
 
     /// Zero the overlap state so that the next call starts a new stream.
@@ -365,9 +371,11 @@ impl<T> ReassignedSpectrogram<T> {
     /// `input` is a typed slice of complex samples in the processor's input
     /// format, shaped `[chunks, chunk_size, 1]`. `output` is a typed slice of
     /// [`ReassignedBin`] cells, shaped `[2 * chunks, chunk_size, 1]` (see the
-    /// [module documentation](self) for the cell layout). `scratch` is a raw
-    /// slice and must be at least [`Self::scratch_size`] bytes. All underlying
-    /// buffers must be created with [`wgpu::BufferUsages::STORAGE`].
+    /// [module documentation](self) for the cell layout). `scratch` holds four
+    /// distinct raw slices: two FFT work buffers, then the windowed and
+    /// time-ramped auxiliary spectra. Each must be at least
+    /// [`Self::scratch_size`] bytes. All underlying buffers must be created
+    /// with [`wgpu::BufferUsages::STORAGE`].
     ///
     /// Only the region described by each typed slice's shape is used; the
     /// backing slices may be larger. The slices must not alias one another;
@@ -390,7 +398,7 @@ impl<T> ReassignedSpectrogram<T> {
         device: &wgpu::Device,
         input: TypedBufferSlice<'_, Complex<T>>,
         output: TypedBufferSlice<'_, ReassignedBin>,
-        scratch: wgpu::BufferSlice<'_>,
+        scratch: [wgpu::BufferSlice<'_>; 4],
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()>
     where
@@ -447,23 +455,25 @@ impl<T> ReassignedSpectrogram<T> {
             .ok_or(Error::AddressOverflow {
                 what: "spectrum byte length",
             })?;
-        let stride = align_up(spectrum_bytes, self.buffer_alignment);
-        let required_scratch =
-            stride
-                .checked_mul(self.regions())
-                .ok_or(Error::AddressOverflow {
-                    what: "scratch byte length",
-                })?;
 
         self.check_bindable("input", &input, input_bytes)?;
         self.check_bindable("output", &output, required_output)?;
-        self.check_bindable("scratch", &scratch, spectrum_bytes)?;
-        if scratch.size() < required_scratch {
-            return Err(Error::BufferSliceTooSmall {
-                name: "scratch",
-                required: required_scratch,
-                actual: scratch.size(),
-            });
+        let scratch_names = ["scratch[0]", "scratch[1]", "scratch[2]", "scratch[3]"];
+        for (index, slice) in scratch.iter().enumerate() {
+            for other in &scratch[..index] {
+                if slice.buffer() == other.buffer() {
+                    return Err(Error::ScratchBuffersAlias);
+                }
+            }
+            let name = scratch_names[index];
+            self.check_bindable(name, slice, spectrum_bytes)?;
+            if slice.size() < spectrum_bytes {
+                return Err(Error::BufferSliceTooSmall {
+                    name,
+                    required: spectrum_bytes,
+                    actual: slice.size(),
+                });
+            }
         }
 
         // The output buffer has the largest scalar index: three floats per
@@ -480,28 +490,13 @@ impl<T> ReassignedSpectrogram<T> {
             });
         }
 
-        let multi_stage = self.stages.len() > 1;
-        let (work_slice, aux_w_slice, aux_nw_slice) = if multi_stage {
-            (
-                scratch.slice(0..spectrum_bytes),
-                scratch.slice(stride..stride + spectrum_bytes),
-                scratch.slice(2 * stride..2 * stride + spectrum_bytes),
-            )
-        } else {
-            let aux_w = scratch.slice(0..spectrum_bytes);
-            let aux_nw = scratch.slice(stride..stride + spectrum_bytes);
-            (aux_w, aux_w, aux_nw)
-        };
-
         let input_binding = shared::bind_slice(&input, input_bytes);
-        // The output buffer has three floats per cell but only two are needed
-        // for a complex spectrum, so it doubles as the second ping-pong
-        // buffer. The combine pass overwrites it with the final cells.
-        let output_spectrum = shared::bind_slice(&output, spectrum_bytes);
         let output_cells = shared::bind_slice(&output, required_output);
-        let work = shared::bind_slice(&work_slice, spectrum_bytes);
-        let aux_w = shared::bind_slice(&aux_w_slice, spectrum_bytes);
-        let aux_nw = shared::bind_slice(&aux_nw_slice, spectrum_bytes);
+        let work0 = shared::bind_slice(&scratch[0], spectrum_bytes);
+        let work1 = shared::bind_slice(&scratch[1], spectrum_bytes);
+        let aux_w = shared::bind_slice(&scratch[2], spectrum_bytes);
+        let aux_nw = shared::bind_slice(&scratch[3], spectrum_bytes);
+        let work = [work0, work1];
         let frames = frames as u32;
 
         {
@@ -510,13 +505,12 @@ impl<T> ReassignedSpectrogram<T> {
                 timestamp_writes: None,
             });
 
-            // Windowed spectrum, then the time-ramped one, each landed in an
-            // auxiliary buffer rather than the caller's output.
+            // Windowed spectrum and time-ramped spectrum, each landed in its
+            // auxiliary buffer.
             self.dispatch_plain(
                 &mut pass,
                 device,
                 &input_binding,
-                &output_spectrum,
                 &work,
                 &aux_w,
                 &self.window,
@@ -526,7 +520,6 @@ impl<T> ReassignedSpectrogram<T> {
                 &mut pass,
                 device,
                 &input_binding,
-                &output_spectrum,
                 &work,
                 &aux_nw,
                 &self.ramped_window,
@@ -539,7 +532,6 @@ impl<T> ReassignedSpectrogram<T> {
                 &mut pass,
                 device,
                 &input_binding,
-                &output_spectrum,
                 &work,
                 &output_cells,
                 &aux_w,
@@ -552,7 +544,7 @@ impl<T> ReassignedSpectrogram<T> {
             // state kernel only reads the source and writes the state buffer,
             // but its layout shares the plain stage bindings.
             let state_bind_group =
-                self.create_plain_bind_group(device, input_binding, output_cells, &self.window);
+                self.create_plain_bind_group(device, input_binding, aux_nw.clone(), &self.window);
             pass.set_pipeline(&self.state_pipeline);
             pass.set_bind_group(0, &state_bind_group, &[]);
             pass.dispatch_workgroups(self.state_workgroups, 1, 1);
@@ -561,25 +553,17 @@ impl<T> ReassignedSpectrogram<T> {
         Ok(())
     }
 
-    /// Number of spectrum-sized scratch regions.
-    fn regions(&self) -> u64 {
-        if self.stages.len() > 1 { 3 } else { 2 }
-    }
-
     /// Dispatch one FFT chain whose last stage uses the plain store.
     ///
     /// `destination` is the auxiliary spectrum that receives the result.
-    /// Inter-stage destinations alternate between the working scratch region
-    /// and the caller's output buffer so that no single dispatch binds one
-    /// buffer as both read-only and read-write.
+    /// Intermediate stages alternate between the two work buffers.
     #[allow(clippy::too_many_arguments)]
     fn dispatch_plain(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
         device: &wgpu::Device,
         input: &wgpu::BufferBinding<'_>,
-        output_spectrum: &wgpu::BufferBinding<'_>,
-        work: &wgpu::BufferBinding<'_>,
+        work: &[wgpu::BufferBinding<'_>; 2],
         destination: &wgpu::BufferBinding<'_>,
         first_window: &wgpu::Buffer,
         frames: u32,
@@ -587,14 +571,10 @@ impl<T> ReassignedSpectrogram<T> {
         let last = self.stages.len() - 1;
         let mut source = input.clone();
         for (index, stage) in self.stages.iter().enumerate() {
-            // Backwards from the final auxiliary destination, the stages
-            // alternate between the output buffer and the work region.
             let destination = if index == last {
                 destination.clone()
-            } else if !(last - index).is_multiple_of(2) {
-                output_spectrum.clone()
             } else {
-                work.clone()
+                work[index % 2].clone()
             };
             let window = if index == 0 {
                 first_window
@@ -617,8 +597,7 @@ impl<T> ReassignedSpectrogram<T> {
         pass: &mut wgpu::ComputePass<'_>,
         device: &wgpu::Device,
         input: &wgpu::BufferBinding<'_>,
-        output_spectrum: &wgpu::BufferBinding<'_>,
-        work: &wgpu::BufferBinding<'_>,
+        work: &[wgpu::BufferBinding<'_>; 2],
         destination: &wgpu::BufferBinding<'_>,
         aux_w: &wgpu::BufferBinding<'_>,
         aux_nw: &wgpu::BufferBinding<'_>,
@@ -629,13 +608,7 @@ impl<T> ReassignedSpectrogram<T> {
         let mut source = input.clone();
         for index in 0..last {
             let stage = &self.stages[index];
-            // The combine stage reads the work region, so the last ordinary
-            // stage must write there.
-            let next = if (last - 1 - index).is_multiple_of(2) {
-                work.clone()
-            } else {
-                output_spectrum.clone()
-            };
+            let next = work[index % 2].clone();
             let window = if index == 0 {
                 first_window
             } else {
@@ -786,12 +759,6 @@ fn spectrum_bytes(input_chunks: u64, chunk_size: u64) -> u64 {
         .saturating_mul(2)
         .saturating_mul(chunk_size)
         .saturating_mul(COMPLEX_F32_BYTES)
-}
-
-/// Round `value` up to a multiple of `alignment`.
-fn align_up(value: u64, alignment: u64) -> u64 {
-    let alignment = alignment.max(1);
-    value.div_ceil(alignment).saturating_mul(alignment)
 }
 
 #[cfg(test)]

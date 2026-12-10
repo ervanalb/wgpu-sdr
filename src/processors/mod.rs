@@ -1,8 +1,9 @@
 //! High-level GPU processors.
 //!
 //! The included processors are [`Stft`], [`ReassignedSpectrogram`], and
-//! [`Channelizer`]. They share framing and FFT plumbing through the private
-//! helpers in this module.
+//! [`Channelizer`]. They share FFT stage rendering, input readers, buffer
+//! validation, and other low-level plumbing through the private helpers in
+//! this module.
 //!
 //! A processor owns every GPU resource that does not depend on a particular
 //! input: compiled pipelines, bind-group layouts, twiddle tables, windows, and

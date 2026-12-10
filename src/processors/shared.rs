@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::fft::{FftPlan, FftStage};
 use crate::kernels::{
     IoFusion, PLAIN_LOAD, PLAIN_LOAD_FN, PLAIN_STORE, PLAIN_STORE_FN, SRC_TYPE_F32, SRC_TYPE_I8,
-    StageOptions, StateUpdateOptions, render_stage, render_state_update,
+    StageOptions, StateUpdateOptions, render_plain_stage, render_stage, render_state_update,
 };
 use crate::slice::TypedElement;
 
@@ -431,21 +431,6 @@ pub(crate) fn build_stage_pipelines(
         .collect()
 }
 
-/// Render a plain FFT stage: no overlap assembly or fusion, just buffered I/O.
-pub(crate) fn plain_stage_shader(chunk_size: u32, stage: &FftStage) -> String {
-    let fusion = IoFusion::plain();
-    render_stage(
-        stage.radix,
-        &StageOptions {
-            chunk_size,
-            workgroup_size: WORKGROUP_SIZE,
-            p: stage.p,
-            src_type: SRC_TYPE_F32,
-            fusion: &fusion,
-        },
-    )
-}
-
 /// Compile plain buffered FFT stages for a plan.
 ///
 /// The input is expected to be laid out as contiguous `chunk_size`-sample
@@ -464,7 +449,7 @@ pub(crate) fn build_plain_stage_pipelines(
             pipeline: create_pipeline(
                 device,
                 layout,
-                &plain_stage_shader(chunk_size, stage),
+                &render_plain_stage(stage.radix, chunk_size, WORKGROUP_SIZE, stage.p),
                 &format!("{label} stage {index}"),
             ),
             workgroups: stage.groups(chunk_size).div_ceil(WORKGROUP_SIZE),
