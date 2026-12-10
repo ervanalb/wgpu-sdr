@@ -31,10 +31,10 @@
 //! so `rate > 1` lowers the output rate and `rate < 1` raises it; `rate = 1`
 //! compiles the resampler out entirely. The stage runs after the overlap-add.
 //!
-//! The CPU keeps the `f64` position of the next output sample and a small
-//! history of the last few stream samples, so cubic windows can cross call
-//! boundaries without accumulating an `f32` position. Sample positions are
-//! computed on the GPU with a 64-bit split multiply of the integer index.
+//! The CPU keeps the `f64` position of the next output sample and the last
+//! three stream samples, so cubic windows can cross call boundaries without
+//! accumulating an `f32` position. Within a call the kernel evaluates each
+//! position as `phi + m * rate` in `f32`.
 //!
 //! # Streaming state
 //!
@@ -355,7 +355,7 @@ impl RealChannelizer {
         let resample = if rate == 1.0 {
             None
         } else {
-            let rate_split = shared::split_rate(rate)?;
+            shared::validate_rate(rate)?;
             let history_bytes = u64::from(shared::RESAMPLE_HISTORY) * F32_BYTES;
             let history = std::array::from_fn(|index| {
                 shared::storage_buffer(
@@ -378,7 +378,7 @@ impl RealChannelizer {
             let pipeline = shared::create_pipeline(
                 device,
                 &pipeline_layout,
-                &shared::resample_shader(false, false, rate_split, 0, 0.0, WORKGROUP_SIZE),
+                &shared::resample_shader(false, false, rate as f32, 0, 0.0, WORKGROUP_SIZE),
                 "wgpu-sdr real channelizer resample",
             );
             Some(ResampleState {
@@ -586,6 +586,11 @@ impl RealChannelizer {
                     what: "stream sample count",
                 })?;
         let resample_count = self.resampled_len(rows);
+        if self.resample.is_some() && input_stream_len > i32::MAX as u64 {
+            return Err(Error::AddressOverflow {
+                what: "stream sample count",
+            });
+        }
         let input_stream_len_u32 =
             u32::try_from(input_stream_len).map_err(|_| Error::AddressOverflow {
                 what: "stream sample count",
@@ -699,13 +704,12 @@ impl RealChannelizer {
         // Per-call resampler parameters live in a tiny buffer created from CPU
         // state, keeping batched encodes independent.
         let resample_params = self.resample.as_ref().map(|resample| {
-            let floor = resample.phase.floor();
             let params = shared::ResampleParams {
                 phasor: [1.0, 0.0],
-                phi_f: (resample.phase - floor) as f32,
-                phi_i: floor as i32,
+                phi: resample.phase as f32,
                 count: resample_count_u32,
                 length: input_stream_len_u32,
+                pad: 0,
             };
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("wgpu-sdr real channelizer resample params"),
@@ -1240,11 +1244,10 @@ mod tests {
             validate(&overlap_shader(k));
             validate(&shared::bluestein_multiply_shader(padded, WORKGROUP_SIZE));
             for rate in [0.5f64, 1.3, 2.5] {
-                let split = shared::split_rate(rate).unwrap();
                 validate(&shared::resample_shader(
                     false,
                     false,
-                    split,
+                    rate as f32,
                     0,
                     0.0,
                     WORKGROUP_SIZE,

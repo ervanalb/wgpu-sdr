@@ -734,7 +734,7 @@ fn cubic_resample(stream: &[Complex<f64>], rate: f64) -> Vec<Complex<f64>> {
     let mut m = 0usize;
     loop {
         let position = m as f64 * rate;
-        if position >= stream.len() as f64 - 2.0 - 1e-3 {
+        if position >= stream.len() as f64 - 2.0 {
             break;
         }
         let j = position.floor();

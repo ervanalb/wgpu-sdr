@@ -176,10 +176,10 @@ and no cross-call drift. Passing `omega = 0` compiles the shift out.
 
 When `rate != 1`, the shifted stream is then cubic-resampled (Catmull-Rom) at
 positions `m * rate`, raising the rate for `rate < 1` and lowering it for
-`rate > 1`. The CPU retains the `f64` position of the next output and a small
-tail of stream samples so cubic windows cross call boundaries; the kernel
-computes each position with a split 64-bit multiply, avoiding `f32` position
-accumulation. Passing `rate = 1` compiles this stage out.
+`rate > 1`. The CPU retains the `f64` position of the next output and the last
+three stream samples so cubic windows cross call boundaries; the kernel
+evaluates each position as `phi + m * rate` in `f32`, counting from zero each
+call. Passing `rate = 1` compiles this stage out.
 
 The persistent overlap-add, remainder, shift-phase, and resampling state live
 in processor-owned buffers; `Channelizer::reset_state` starts a new stream.
@@ -233,7 +233,7 @@ input rows per call must be even.
 An optional `rate` cubic-resamples (Catmull-Rom) the real output at positions
 `m * rate` before repacking: `rate > 1` lowers the output rate and `rate < 1`
 raises it, and `rate = 1` compiles the stage out. The `f64` position and a
-small sample history are retained across calls so interpolation windows cross
+three-sample history are retained across calls so interpolation windows cross
 call boundaries.
 
 | buffer  | shape | usage |

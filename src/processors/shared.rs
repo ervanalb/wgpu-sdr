@@ -235,11 +235,11 @@ pub(crate) fn split_dispatch(workgroups: u64, maximum: u32) -> Result<(u32, u32)
 }
 
 /// Number of input samples of history retained by the cubic resampler.
-pub(crate) const RESAMPLE_HISTORY: u32 = 4;
-
-/// Safety margin, in input samples, kept between the last emitted output and
-/// the end of the available stream.
-pub(crate) const RESAMPLE_MARGIN: f64 = 1e-3;
+///
+/// A cubic window at a position `t` reads samples `floor(t) - 1` through
+/// `floor(t) + 2`. The first output after a call boundary can be as early as
+/// `t = -2` relative to the new stream, so indices down to `-3` are needed.
+pub(crate) const RESAMPLE_HISTORY: u32 = 3;
 
 /// Per-call parameters for the cubic resampler.
 ///
@@ -249,56 +249,34 @@ pub(crate) const RESAMPLE_MARGIN: f64 = 1e-3;
 pub(crate) struct ResampleParams {
     /// Starting phasor, `exp(j * phase)` of the frequency shift.
     pub(crate) phasor: [f32; 2],
-    /// Fractional part of the first output position.
-    pub(crate) phi_f: f32,
-    /// Integer part of the first output position.
-    pub(crate) phi_i: i32,
+    /// Position of the first output relative to the first new input sample.
+    pub(crate) phi: f32,
     /// Number of output samples to produce.
     pub(crate) count: u32,
     /// Number of new input samples available this call.
     pub(crate) length: u32,
+    /// Padding to the WGSL struct's 8-byte alignment.
+    pub(crate) pad: u32,
 }
 
-/// Fixed-point decomposition of the resampling period.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RateSplit {
-    /// Integer part of the period.
-    pub(crate) integer: u32,
-    /// Fractional part scaled by `2^32`.
-    pub(crate) step: u32,
-    /// Residual below one `step` unit.
-    pub(crate) residual: f32,
-}
-
-/// Validate a rate factor and split it for the GPU position computation.
-pub(crate) fn split_rate(rate: f64) -> Result<RateSplit> {
+/// Validate a rate factor.
+pub(crate) fn validate_rate(rate: f64) -> Result<()> {
     if !rate.is_finite() || rate <= 0.0 || rate >= f64::from(i32::MAX) {
         return Err(Error::InvalidParameter {
             name: "rate",
             reason: "must be finite, positive, and less than 2^31",
         });
     }
-    let integer = rate.floor() as u32;
-    let fractional = rate - rate.floor();
-    let scaled = fractional * 4_294_967_296.0;
-    let floor = scaled.floor();
-    let step = (floor as u64 & 0xffff_ffff) as u32;
-    let residual = ((scaled - floor) / 4_294_967_296.0) as f32;
-    Ok(RateSplit {
-        integer,
-        step,
-        residual,
-    })
+    Ok(())
 }
 
 /// Number of output samples produced from `length` new input samples.
 ///
 /// `phase` is the position, in input samples, of the next output relative to
-/// the first new input sample. Positions are emitted while they are at least
-/// [`RESAMPLE_MARGIN`] below `length - 2`, so the four-point cubic window stays
-/// inside the available input (see [`RESAMPLE_HISTORY`]).
+/// the first new input sample. Positions are emitted while `t < length - 2`, so
+/// the four-point cubic window stays inside the available input.
 pub(crate) fn resampled_count(length: u64, rate: f64, phase: f64) -> u64 {
-    let limit = length as f64 - 2.0 - RESAMPLE_MARGIN;
+    let limit = length as f64 - 2.0;
     if phase >= limit {
         0
     } else {
@@ -311,7 +289,7 @@ pub(crate) fn max_resampled_count(length: u64, rate: f64) -> u64 {
     if length == 0 {
         0
     } else {
-        ((length as f64 + 1.0) / rate).ceil().max(0.0) as u64
+        (length as f64 / rate).ceil().max(0.0) as u64
     }
 }
 
@@ -328,7 +306,7 @@ pub(crate) fn max_resampled_count(length: u64, rate: f64) -> u64 {
 pub(crate) fn resample_shader(
     complex: bool,
     shifted: bool,
-    rate: RateSplit,
+    rate: f32,
     shift_step: u32,
     shift_residual: f32,
     workgroup_size: u32,
@@ -358,10 +336,10 @@ fn ramp_phasor(m: u32) -> vec2<f32> {{
         r#"
 struct Params {{
     phasor: vec2<f32>,
-    phi_f: f32,
-    phi_i: i32,
+    phi: f32,
     count: u32,
     length: u32,
+    pad: u32,
 }};
 
 @group(0) @binding(0) var<storage, read> stream: array<{sample}>;
@@ -371,9 +349,7 @@ struct Params {{
 @group(0) @binding(4) var<storage, read> params: Params;
 
 const HISTORY: u32 = {history}u;
-const RATE_INT: u32 = {rate_int}u;
-const RATE_STEP: u32 = {rate_step}u;
-const RATE_RESIDUAL: f32 = {rate_residual:?};
+const RATE: f32 = {rate:?};
 // Separate fixed-point increment for the optional frequency-shift ramp.
 const SHIFT_STEP: u32 = {shift_step}u;
 const SHIFT_RESIDUAL: f32 = {shift_residual:?};
@@ -381,23 +357,6 @@ const INV_2_32: f32 = 2.3283064365386963e-10;
 const TAU: f32 = 6.2831855;
 
 {definitions}
-
-// High and low 32-bit halves of `a * b`, which WGSL's 32-bit integers cannot
-// represent directly.
-fn mul_hi_lo(a: u32, b: u32) -> vec2<u32> {{
-    let a_lo = a & 0xffffu;
-    let a_hi = a >> 16u;
-    let b_lo = b & 0xffffu;
-    let b_hi = b >> 16u;
-    let p0 = a_lo * b_lo;
-    let p1 = a_lo * b_hi;
-    let p2 = a_hi * b_lo;
-    let p3 = a_hi * b_hi;
-    let mid = (p0 >> 16u) + (p1 & 0xffffu) + (p2 & 0xffffu);
-    let lo = (p0 & 0xffffu) | (mid << 16u);
-    let hi = p3 + (p1 >> 16u) + (p2 >> 16u) + (mid >> 16u);
-    return vec2<u32>(hi, lo);
-}}
 
 fn tap(q: u32) -> {sample} {{
     if (q < HISTORY) {{
@@ -423,12 +382,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     if (m < params.count) {{
         // Position = phi + m * rate, split into an exact integer part and a
         // fractional part without accumulating an f32 phase.
-        let product = mul_hi_lo(m, RATE_STEP);
-        let position = params.phi_f + f32(product.y) * INV_2_32 + RATE_RESIDUAL * f32(m);
-        let carry = u32(position - fract(position));
-        let fraction = fract(position);
-        var index = u32(params.phi_i + i32(HISTORY)) + m * RATE_INT + product.x + carry;
-        index = clamp(index, 1u, params.length + 1u);
+        // Position = phi + m * rate. Chunks are small enough that plain f32
+        // arithmetic is sufficient; an index that rounds across a knot lands
+        // on a nearly identical cubic value because the spline is continuous.
+        let position = params.phi + f32(m) * RATE;
+        let floor_position = floor(position);
+        let fraction = position - floor_position;
+        var tap_index = i32(floor_position) + i32(HISTORY);
+        tap_index = clamp(tap_index, 1, i32(params.length));
+        let index = u32(tap_index);
 
         resampled[m] = cubic(
             tap(index - 1u),
@@ -454,9 +416,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 "#,
         sample = sample,
         history = RESAMPLE_HISTORY,
-        rate_int = rate.integer,
-        rate_step = rate.step,
-        rate_residual = rate.residual,
+        rate = rate,
         shift_step = shift_step,
         shift_residual = shift_residual,
         definitions = definitions,

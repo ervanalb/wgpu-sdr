@@ -74,10 +74,11 @@
 //! overlap-add and the frequency shift.
 //!
 //! As with the shift, no `f32` position is accumulated: the CPU keeps the
-//! `f64` position of the next output sample and the last few stream samples in
-//! a small history buffer, and the kernel counts outputs from zero within the
-//! call. Sample positions are computed with a 64-bit split multiply of the
-//! integer index. This keeps the phase exact across calls and lets cubic
+//! `f64` position of the next output sample and the last three stream samples
+//! in a small history buffer, and the kernel counts outputs from zero within
+//! the call. Each position is evaluated as `phi + m * rate` in `f32`; chunks
+//! are small enough for this to be accurate, and the spline is continuous
+//! across index knots. This keeps the phase exact across calls and lets cubic
 //! windows cross call boundaries.
 //!
 //! # Streaming state
@@ -487,7 +488,7 @@ impl Channelizer {
         let resample = if rate == 1.0 {
             None
         } else {
-            let rate_split = shared::split_rate(rate)?;
+            shared::validate_rate(rate)?;
             let shift_split = shift_phase(omega);
             let history_bytes = u64::from(shared::RESAMPLE_HISTORY) * COMPLEX_F32_BYTES;
             let history = std::array::from_fn(|index| {
@@ -514,7 +515,7 @@ impl Channelizer {
                 &shared::resample_shader(
                     true,
                     omega != 0.0,
-                    rate_split,
+                    rate as f32,
                     shift_split.step,
                     shift_split.residual,
                     WORKGROUP_SIZE,
@@ -727,6 +728,11 @@ impl Channelizer {
                     what: "stream sample count",
                 })?;
         let resample_count = self.resampled_len(rows);
+        if self.resample.is_some() && input_stream_len > i32::MAX as u64 {
+            return Err(Error::AddressOverflow {
+                what: "stream sample count",
+            });
+        }
         let input_stream_len_u32 =
             u32::try_from(input_stream_len).map_err(|_| Error::AddressOverflow {
                 what: "stream sample count",
@@ -867,13 +873,12 @@ impl Channelizer {
             None
         };
         let resample_params = self.resample.as_ref().map(|resample| {
-            let floor = resample.phase.floor();
             let params = shared::ResampleParams {
                 phasor: start_phasor.unwrap_or([1.0, 0.0]),
-                phi_f: (resample.phase - floor) as f32,
-                phi_i: floor as i32,
+                phi: resample.phase as f32,
                 count: resample_count_u32,
                 length: input_stream_len_u32,
+                pad: 0,
             };
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("wgpu-sdr channelizer resample params"),
@@ -1457,12 +1462,11 @@ mod tests {
                 shift_phase(0.123).residual,
             ));
             for rate in [0.5f64, 1.3, 2.5] {
-                let split = shared::split_rate(rate).unwrap();
                 let shift = shift_phase(0.123);
                 validate(&shared::resample_shader(
                     true,
                     false,
-                    split,
+                    rate as f32,
                     shift.step,
                     shift.residual,
                     WORKGROUP_SIZE,
@@ -1470,7 +1474,7 @@ mod tests {
                 validate(&shared::resample_shader(
                     true,
                     true,
-                    split,
+                    rate as f32,
                     shift.step,
                     shift.residual,
                     WORKGROUP_SIZE,

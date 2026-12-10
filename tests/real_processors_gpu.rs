@@ -685,7 +685,7 @@ fn cubic_resample_real(stream: &[f64], rate: f64) -> Vec<f64> {
     let mut m = 0usize;
     loop {
         let position = m as f64 * rate;
-        if position >= stream.len() as f64 - 2.0 - 1e-3 {
+        if position >= stream.len() as f64 - 2.0 {
             break;
         }
         let j = position.floor();
