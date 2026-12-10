@@ -150,10 +150,10 @@ For each input row the processor:
 The number of input rows passed to one `encode` call must be even. The
 overlap-add state holds three logical half-chunks: the pending output first
 half (a sum of two windowed contributions) and the previous row's second half,
-stored as two `K / 2`-sample values. This delays the stream by one half-chunk,
-so each pair of rows produces one `K`-sample chunk. With full-band input and
-`M = K`, the output is delayed by exactly one chunk: the first chunk is zeros
-and the last input chunk is still pending.
+stored as the two halves of one `K`-sample buffer. This delays the stream by
+one half-chunk, so each pair of rows produces one `K`-sample chunk. With
+full-band input and `M = K`, the output is delayed by exactly one chunk: the
+first chunk is zeros and the last input chunk is still pending.
 
 If the input rows are `C`-bin STFT frames with hop `C / 2`, the output sample
 rate is `K / C` times the original, so `K < C` decimates and `K > C`

@@ -180,6 +180,72 @@ fn channelizer_preserves_carry_and_overlap_across_calls() {
     assert_close(&combined, &whole, "combined calls");
 }
 
+/// With `M` larger than one call's stream, several calls accumulate into the
+/// remainder without producing any output rows; the first full chunk then
+/// drains the old remainder and leaves a new trailing remainder.
+#[test]
+fn channelizer_accumulates_a_remainder_across_short_calls() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let (width, start, n_bins, left, right, output_chunk) =
+        (32usize, 0usize, 32usize, 0usize, 0usize, 100usize);
+    let rows_per_call = 2usize;
+    let calls = 4usize;
+    let k = n_bins;
+
+    let samples = f32_samples(calls * rows_per_call * width * 2);
+    let spectra = complex_f64(&samples);
+    let processor = Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+
+    let mut carry: Vec<Complex<f64>> = Vec::new();
+    let mut overlap = zeros(k);
+    let mut combined = Vec::new();
+
+    for call in 0..calls {
+        let offset = call * rows_per_call;
+        let call_samples = &samples[offset * width * 2..(offset + rows_per_call) * width * 2];
+        let actual = run_channelizer(
+            &device,
+            &queue,
+            &processor,
+            call_samples,
+            width,
+            rows_per_call,
+        );
+        let (expected, new_carry, new_overlap) = reference_channelizer(
+            &spectra[offset * width..(offset + rows_per_call) * width],
+            width,
+            start,
+            n_bins,
+            left,
+            right,
+            output_chunk,
+            &carry,
+            &overlap,
+        );
+        assert_close(&actual, &expected, &format!("short call {call}"));
+        combined.extend_from_slice(&actual);
+        carry = new_carry;
+        overlap = new_overlap;
+    }
+
+    // Only the fourth call produces a full chunk.
+    assert_eq!(combined.len(), output_chunk * 2);
+    let (whole, _, _) = reference_channelizer(
+        &spectra,
+        width,
+        start,
+        n_bins,
+        left,
+        right,
+        output_chunk,
+        &[],
+        &zeros(k),
+    );
+    assert_close(&combined, &whole, "combined short calls");
+}
+
 #[test]
 fn channelizer_reconstructs_a_full_band_stft() {
     let Some((device, queue)) = setup() else {

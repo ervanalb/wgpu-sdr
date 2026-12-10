@@ -56,7 +56,8 @@
 //! call. It owns two persistent states:
 //!
 //! - `(s, d)`: the pending output half-chunk and the previous row's second
-//!   half, each `K / 2` samples, and
+//!   half, each `K / 2` samples and stored contiguously in one `K`-sample
+//!   buffer, and
 //! - a remainder of fewer than `M` samples left over from the previous call's
 //!   output repacking.
 //!
@@ -70,12 +71,15 @@
 //! The overlap-added stream is repacked into complete `M`-sample rows. Full
 //! rows are written to the caller's output; the final partial row is kept in
 //! the persistent remainder buffer and prepended to the next call's stream.
-//! [`Channelizer::output_chunks`] and [`Channelizer::output_size`] account for
-//! the remainder. The caller's output buffer is assembled from the GPU stream
-//! with buffer-to-buffer copies, so it needs
-//! [`COPY_DST`](wgpu::BufferUsages::COPY_DST); it is never bound to a shader
-//! and does not need `STORAGE`. Scratch is shader-bound and copied from, so it
-//! needs `STORAGE` and [`COPY_SRC`](wgpu::BufferUsages::COPY_SRC).
+//! If the old remainder plus the new stream is shorter than one chunk, the
+//! stream is appended in place after the old remainder; otherwise the old
+//! remainder is copied into the first output row before the remainder buffer
+//! is refilled. [`Channelizer::output_chunks`] and
+//! [`Channelizer::output_size`] account for the remainder. The caller's output
+//! buffer is assembled from the GPU stream with buffer-to-buffer copies, so it
+//! needs [`COPY_DST`](wgpu::BufferUsages::COPY_DST); it is never bound to a
+//! shader and does not need `STORAGE`. Scratch is shader-bound and copied from,
+//! so it needs `STORAGE` and [`COPY_SRC`](wgpu::BufferUsages::COPY_SRC).
 
 use std::cell::Cell;
 
@@ -118,19 +122,20 @@ pub struct Channelizer {
     multiply_layout: wgpu::BindGroupLayout,
     postprocess_layout: wgpu::BindGroupLayout,
     overlap_layout: wgpu::BindGroupLayout,
+    state_layout: wgpu::BindGroupLayout,
 
     prepare_pipeline: wgpu::ComputePipeline,
     multiply_pipeline: wgpu::ComputePipeline,
     postprocess_pipeline: wgpu::ComputePipeline,
     overlap_pipeline: wgpu::ComputePipeline,
+    state_pipeline: wgpu::ComputePipeline,
     fft_stages: Vec<shared::StagePipeline>,
 
-    /// Ping-pong overlap-add state; the active half is read, the other written.
-    overlap: [wgpu::Buffer; 2],
-    overlap_active: Cell<usize>,
-    /// Ping-pong output remainder; the active half holds `carry_len` samples.
-    carry: [wgpu::Buffer; 2],
-    carry_active: Cell<usize>,
+    /// One chunk of overlap state `(s, d)`, read by the first row pair and
+    /// replaced by the state-update pass.
+    overlap: wgpu::Buffer,
+    /// Output remainder of fewer than `M` samples.
+    remainder: wgpu::Buffer,
     carry_len: Cell<u32>,
 
     buffer_alignment: u64,
@@ -239,28 +244,24 @@ impl Channelizer {
             wgpu::BufferUsages::STORAGE,
         );
 
-        // Overlap state is `(s, d)`: the pending output first half and the
-        // previous row's second half, each `K / 2` samples. Two buffers are
-        // ping-ponged because the last row pair writes the next state while
-        // the first pair reads the current one.
+        // Overlap state is one contiguous chunk `(s, d)`: the pending output
+        // first half followed by the previous row's second half.
         let overlap_bytes = u64::from(length) * COMPLEX_F32_BYTES;
-        let overlap = std::array::from_fn(|index| {
-            shared::storage_buffer(
-                device,
-                &format!("wgpu-sdr channelizer overlap {index}"),
-                &vec![0u8; overlap_bytes as usize],
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            )
-        });
+        let overlap = shared::storage_buffer(
+            device,
+            "wgpu-sdr channelizer overlap state",
+            &vec![0u8; overlap_bytes as usize],
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        // The remainder is always shorter than one output chunk and is
+        // assembled and consumed with buffer-to-buffer copies.
         let carry_bytes = u64::from(output_chunk.saturating_sub(1)).max(1) * COMPLEX_F32_BYTES;
-        let carry = std::array::from_fn(|index| {
-            shared::storage_buffer(
-                device,
-                &format!("wgpu-sdr channelizer carry {index}"),
-                &vec![0u8; carry_bytes as usize],
-                wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            )
-        });
+        let remainder = shared::storage_buffer(
+            device,
+            "wgpu-sdr channelizer remainder",
+            &vec![0u8; carry_bytes as usize],
+            wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        );
 
         let read = wgpu::BufferBindingType::Storage { read_only: true };
         let write = wgpu::BufferBindingType::Storage { read_only: false };
@@ -287,7 +288,12 @@ impl Channelizer {
         let overlap_layout = shared::create_bind_group_layout(
             device,
             "wgpu-sdr channelizer overlap bind group layout",
-            &[write, write, read, write],
+            &[write, write, read],
+        );
+        let state_layout = shared::create_bind_group_layout(
+            device,
+            "wgpu-sdr channelizer state bind group layout",
+            &[read, write],
         );
 
         let prepare_pl = shared::create_pipeline_layout(
@@ -314,6 +320,11 @@ impl Channelizer {
             device,
             "wgpu-sdr channelizer overlap pipeline layout",
             &overlap_layout,
+        );
+        let state_pl = shared::create_pipeline_layout(
+            device,
+            "wgpu-sdr channelizer state pipeline layout",
+            &state_layout,
         );
 
         let prepare_pipeline = shared::create_pipeline(
@@ -346,6 +357,12 @@ impl Channelizer {
             &overlap_shader(length),
             "wgpu-sdr channelizer overlap",
         );
+        let state_pipeline = shared::create_pipeline(
+            device,
+            &state_pl,
+            &state_shader(length, padded_fft_length),
+            "wgpu-sdr channelizer state update",
+        );
         let fft_stages = shared::build_plain_stage_pipelines(
             device,
             &fft_pl,
@@ -374,15 +391,15 @@ impl Channelizer {
             multiply_layout,
             postprocess_layout,
             overlap_layout,
+            state_layout,
             prepare_pipeline,
             multiply_pipeline,
             postprocess_pipeline,
             overlap_pipeline,
+            state_pipeline,
             fft_stages,
             overlap,
-            overlap_active: Cell::new(0),
-            carry,
-            carry_active: Cell::new(0),
+            remainder,
             carry_len: Cell::new(0),
             buffer_alignment: limits.buffer_alignment,
             max_frames: limits.max_frames,
@@ -462,16 +479,8 @@ impl Channelizer {
     /// any work whose state update should be discarded and before the next
     /// [`Channelizer::encode`].
     pub fn reset_state(&self, encoder: &mut wgpu::CommandEncoder) {
-        for buffer in [
-            &self.overlap[0],
-            &self.overlap[1],
-            &self.carry[0],
-            &self.carry[1],
-        ] {
-            encoder.clear_buffer(buffer, 0, None);
-        }
-        self.overlap_active.set(0);
-        self.carry_active.set(0);
+        encoder.clear_buffer(&self.overlap, 0, None);
+        encoder.clear_buffer(&self.remainder, 0, None);
         self.carry_len.set(0);
     }
 
@@ -646,7 +655,6 @@ impl Channelizer {
         let widest = self.padded_fft_length.div_ceil(WORKGROUP_SIZE);
 
         let stream_region;
-        let next_overlap;
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -703,10 +711,8 @@ impl Channelizer {
             pass.set_bind_group(0, &postprocess, &[]);
             pass.dispatch_workgroups(self.length.div_ceil(WORKGROUP_SIZE), rows_u32, 1);
 
-            // Pairwise 50% overlap-add. Each pair emits one K-sample chunk;
-            // the last pair stores the next call's (s, d) state.
+            // Pairwise 50% overlap-add. Each pair emits one K-sample chunk.
             stream_region = 1 - time_region;
-            next_overlap = 1 - self.overlap_active.get();
             let overlap = self.bind_group(
                 device,
                 &self.overlap_layout,
@@ -714,86 +720,93 @@ impl Channelizer {
                 &[
                     wgpu::BindingResource::Buffer(regions[time_region].clone()),
                     wgpu::BindingResource::Buffer(regions[stream_region].clone()),
-                    self.overlap[self.overlap_active.get()].as_entire_binding(),
-                    self.overlap[next_overlap].as_entire_binding(),
+                    self.overlap.as_entire_binding(),
                 ],
             );
             pass.set_pipeline(&self.overlap_pipeline);
             pass.set_bind_group(0, &overlap, &[]);
             pass.dispatch_workgroups(self.half_length.div_ceil(WORKGROUP_SIZE), pairs_u32, 1);
+
+            // Replace (s, d) with the last row pair's next state. This is a
+            // separate dispatch so the first pair can read the old state while
+            // the last pair provides the new one without a ping-pong buffer.
+            let state = self.bind_group(
+                device,
+                &self.state_layout,
+                "wgpu-sdr channelizer state",
+                &[
+                    wgpu::BindingResource::Buffer(regions[time_region].clone()),
+                    self.overlap.as_entire_binding(),
+                ],
+            );
+            pass.set_pipeline(&self.state_pipeline);
+            pass.set_bind_group(0, &state, &[]);
+            pass.dispatch_workgroups(self.half_length.div_ceil(WORKGROUP_SIZE), 1, 1);
         }
 
-        // Repack the reduced stream into full M-sample output rows on the CPU:
-        // the stream is the old remainder followed by this call's samples.
-        let old_carry_index = self.carry_active.get();
-        let new_carry_index = 1 - old_carry_index;
-        let old_carry = &self.carry[old_carry_index];
-        let new_carry = &self.carry[new_carry_index];
+        // Repack the reduced stream into full M-sample output rows. When the
+        // old remainder plus this call's stream is shorter than one chunk, the
+        // old remainder stays in place and the stream is appended after it.
+        // Otherwise the old remainder is copied into the first output row
+        // before the remainder buffer is overwritten.
         let stream_offset = scratch.offset() + if stream_region == 0 { 0 } else { stride };
-
         let carried = u64::from(self.carry_len.get());
         let produced = pairs.saturating_mul(u64::from(self.length));
         let total = carried + produced;
         let chunk = u64::from(self.output_chunk);
         let chunks = total / chunk;
         let split = chunks * chunk;
-        let remainder = total - split;
+        let remainder_len = total - split;
         debug_assert_eq!(chunks, expected_chunks);
 
-        let output_buffer = output.buffer();
-        let output_offset = output.offset();
-        let carried_into_output = carried.min(split);
-        copy_bytes(
-            encoder,
-            old_carry,
-            0,
-            output_buffer,
-            output_offset,
-            carried_into_output * COMPLEX_F32_BYTES,
-        );
-        if split > carried {
+        if chunks == 0 {
+            copy_bytes(
+                encoder,
+                scratch.buffer(),
+                stream_offset,
+                &self.remainder,
+                carried * COMPLEX_F32_BYTES,
+                produced * COMPLEX_F32_BYTES,
+            );
+        } else {
+            let output_buffer = output.buffer();
+            let output_offset = output.offset();
+
+            // The first chunk starts with the old remainder.
+            copy_bytes(
+                encoder,
+                &self.remainder,
+                0,
+                output_buffer,
+                output_offset,
+                carried * COMPLEX_F32_BYTES,
+            );
+
+            // The rest of the full chunks come from the new stream.
+            let stream_into_output = split - carried;
             copy_bytes(
                 encoder,
                 scratch.buffer(),
                 stream_offset,
                 output_buffer,
                 output_offset + carried * COMPLEX_F32_BYTES,
-                (split - carried) * COMPLEX_F32_BYTES,
+                stream_into_output * COMPLEX_F32_BYTES,
             );
-        }
 
-        // The new remainder is a suffix of (old remainder + stream), so it can
-        // reuse a suffix of the old remainder. If both lived in one buffer,
-        // that self-copy would overlap, which `copy_buffer_to_buffer` forbids.
-        // Writing into the other buffer keeps every source and destination
-        // range disjoint.
-        let mut filled = 0u64;
-        if split < carried {
-            let length = carried - split;
+            // The trailing partial chunk replaces the remainder. This copy is
+            // ordered after the old remainder was read above.
+            let stream_tail = produced - stream_into_output;
             copy_bytes(
                 encoder,
-                old_carry,
-                split * COMPLEX_F32_BYTES,
-                new_carry,
+                scratch.buffer(),
+                stream_offset + stream_into_output * COMPLEX_F32_BYTES,
+                &self.remainder,
                 0,
-                length * COMPLEX_F32_BYTES,
+                stream_tail * COMPLEX_F32_BYTES,
             );
-            filled = length;
         }
-        let stream_start = split.saturating_sub(carried);
-        let stream_tail = remainder - filled;
-        copy_bytes(
-            encoder,
-            scratch.buffer(),
-            stream_offset + stream_start * COMPLEX_F32_BYTES,
-            new_carry,
-            filled * COMPLEX_F32_BYTES,
-            stream_tail * COMPLEX_F32_BYTES,
-        );
 
-        self.overlap_active.set(next_overlap);
-        self.carry_active.set(new_carry_index);
-        self.carry_len.set(remainder as u32);
+        self.carry_len.set(remainder_len as u32);
 
         Ok(())
     }
@@ -822,7 +835,7 @@ impl Channelizer {
                     // The plain stage does not read these two, but its bind
                     // group layout still declares them.
                     self.pre_chirp.as_entire_binding(),
-                    self.overlap[self.overlap_active.get()].as_entire_binding(),
+                    self.overlap.as_entire_binding(),
                 ],
             );
             pass.set_pipeline(&stage.pipeline);
@@ -1019,42 +1032,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 /// WGSL for the pairwise 50% overlap-add reduce.
 ///
 /// Each workgroup row handles one pair of IFFT rows and emits one `K`-sample
-/// chunk. `state_in`/`state_out` hold `(s, d)`: the pending output first half
-/// and the previous row's second half, each `HALF` samples.
+/// chunk. `state` holds `(s, d)`: the pending output first half and the
+/// previous row's second half, each `HALF` samples.
 fn overlap_shader(k: u32) -> String {
     let half = k / 2;
     format!(
         r#"
 @group(0) @binding(0) var<storage, read_write> time: array<vec2<f32>>;
 @group(0) @binding(1) var<storage, read_write> stream: array<vec2<f32>>;
-@group(0) @binding(2) var<storage, read> state_in: array<vec2<f32>>;
-@group(0) @binding(3) var<storage, read_write> state_out: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read> state: array<vec2<f32>>;
 
 const K: u32 = {k}u;
 const HALF: u32 = {half}u;
 
 @compute @workgroup_size({workgroup_size}, 1, 1)
-fn main(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(num_workgroups) groups: vec3<u32>,
-) {{
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let index = gid.x;
     let pair = gid.y;
     if (index >= HALF) {{ return; }}
-    let pairs = groups.y;
 
     let row0 = pair * 2u;
     let row1 = row0 + 1u;
     let a0 = time[row0 * K + index];
-    let b0 = time[row0 * K + HALF + index];
-    let a1 = time[row1 * K + index];
-    let b1 = time[row1 * K + HALF + index];
 
     var pending: vec2<f32>;
     var overlap: vec2<f32>;
     if (pair == 0u) {{
-        pending = state_in[index];
-        overlap = state_in[HALF + index];
+        pending = state[index];
+        overlap = state[HALF + index];
     }} else {{
         let earlier_row = row0 - 2u;
         let middle_row = row0 - 1u;
@@ -1066,15 +1071,44 @@ fn main(
     // second half completes from the previous overlap and the current row.
     stream[pair * K + index] = pending;
     stream[pair * K + HALF + index] = overlap + a0;
-
-    if (pair == pairs - 1u) {{
-        state_out[index] = b0 + a1;
-        state_out[HALF + index] = b1;
-    }}
 }}
 "#,
         k = k,
         half = half,
+        workgroup_size = WORKGROUP_SIZE,
+    )
+}
+
+/// WGSL that replaces the overlap state `(s, d)` with the pending values from
+/// the last two time rows.
+///
+/// The number of rows is recovered from the bound time region's length.
+fn state_shader(k: u32, padded: u32) -> String {
+    let half = k / 2;
+    format!(
+        r#"
+@group(0) @binding(0) var<storage, read> time: array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read_write> state: array<vec2<f32>>;
+
+const K: u32 = {k}u;
+const HALF: u32 = {half}u;
+const PADDED: u32 = {padded}u;
+
+@compute @workgroup_size({workgroup_size}, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let index = gid.x;
+    if (index >= HALF) {{ return; }}
+
+    let rows = arrayLength(&time) / PADDED;
+    let last = rows - 1u;
+    let before = last - 1u;
+    state[index] = time[before * K + HALF + index] + time[last * K + index];
+    state[HALF + index] = time[last * K + HALF + index];
+}}
+"#,
+        k = k,
+        half = half,
+        padded = padded,
         workgroup_size = WORKGROUP_SIZE,
     )
 }
@@ -1115,6 +1149,7 @@ mod tests {
             validate(&multiply_shader(padded));
             validate(&postprocess_shader(k as u32, padded));
             validate(&overlap_shader(k as u32));
+            validate(&state_shader(k as u32, padded));
 
             for stage in plan.fft_plan().stages() {
                 validate(&shared::plain_stage_shader(padded, stage, "read_write"));
