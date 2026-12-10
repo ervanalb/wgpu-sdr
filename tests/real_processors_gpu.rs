@@ -370,7 +370,7 @@ fn real_istft_matches_host_reference() {
     for (width, start, n_bins, left, right, output_chunk, rows) in configs {
         let samples = f32_samples(rows * width * 2);
         let mut processor =
-            RealIstft::new(&device, start, n_bins, left, right, output_chunk, 1.0).unwrap();
+            RealIstft::new(&device, start, n_bins, left, right, output_chunk).unwrap();
         let actual = run_real_istft(&device, &queue, &mut processor, &samples, width, rows);
 
         let one_sided = left + n_bins + right;
@@ -408,8 +408,7 @@ fn real_istft_preserves_state_across_calls() {
 
     let samples = f32_samples(rows * width * 2);
     let spectra = complex_f64(&samples);
-    let mut processor =
-        RealIstft::new(&device, start, n_bins, left, right, output_chunk, 1.0).unwrap();
+    let mut processor = RealIstft::new(&device, start, n_bins, left, right, output_chunk).unwrap();
 
     let mut carry: Vec<f64> = Vec::new();
     let mut overlap = zeros(k);
@@ -465,8 +464,7 @@ fn real_istft_accumulates_a_remainder_across_short_calls() {
 
     let samples = f32_samples(calls * rows_per_call * width * 2);
     let spectra = complex_f64(&samples);
-    let mut processor =
-        RealIstft::new(&device, start, n_bins, left, right, output_chunk, 1.0).unwrap();
+    let mut processor = RealIstft::new(&device, start, n_bins, left, right, output_chunk).unwrap();
 
     let mut carry: Vec<f64> = Vec::new();
     let mut overlap = zeros(k);
@@ -527,7 +525,7 @@ fn real_stft_and_istft_reconstruct_real_samples() {
     // real -> one-sided spectra -> real, full band.
     let spectra = run_real_stft(&device, &queue, chunk, chunks, &samples);
     let bins = chunk / 2 + 1;
-    let mut processor = RealIstft::new(&device, 0, bins, 0, 0, chunk, 1.0).unwrap();
+    let mut processor = RealIstft::new(&device, 0, bins, 0, 0, chunk).unwrap();
     let rows = 2 * chunks;
     let output = run_real_istft(&device, &queue, &mut processor, &spectra, bins, rows);
 
@@ -561,20 +559,19 @@ fn real_istft_validates_configuration_and_slices() {
 
     // A one-sided synthesis lattice shorter than 3 bins is rejected.
     for (left, n_bins, right) in [(0usize, 2usize, 0usize), (0, 1, 1), (1, 0, 0)] {
-        let err = RealIstft::new(&device, 0, n_bins, left, right, 8, 1.0).unwrap_err();
+        let err = RealIstft::new(&device, 0, n_bins, left, right, 8).unwrap_err();
         assert!(
             matches!(err, Error::InvalidParameter { .. }),
             "l={left} n={n_bins} r={right}: unexpected error {err}"
         );
     }
     // Odd lengths are fine now that the layout is one-sided.
-    assert!(RealIstft::new(&device, 0, 2, 0, 1, 8, 1.0).is_ok());
+    assert!(RealIstft::new(&device, 0, 2, 0, 1, 8).is_ok());
 
     let width = 16usize;
     let rows = 4usize;
     let (start, n_bins, left, right, output_chunk) = (10usize, 4usize, 2usize, 2usize, 8usize);
-    let mut processor =
-        RealIstft::new(&device, start, n_bins, left, right, output_chunk, 1.0).unwrap();
+    let mut processor = RealIstft::new(&device, start, n_bins, left, right, output_chunk).unwrap();
     let chunks = processor.output_chunks(rows as u64);
     let output_size = processor.output_size(rows as u64);
     let scratch_size = processor.scratch_size(rows as u64);
@@ -636,220 +633,4 @@ fn real_istft_validates_configuration_and_slices() {
         matches!(err, Error::InvalidShape { name: "output", .. }),
         "unexpected error: {err}"
     );
-}
-
-/// Reconstruct the full pre-resampling stream produced across `parts` calls.
-#[allow(clippy::too_many_arguments)]
-fn reference_real_produced(
-    spectra: &[Complex<f64>],
-    width: usize,
-    start: usize,
-    n_bins: usize,
-    left: usize,
-    right: usize,
-    output_chunk: usize,
-    parts: &[usize],
-) -> Vec<f64> {
-    let one_sided = left + n_bins + right;
-    let k = 2 * (one_sided - 1);
-    let mut previous_carry: Vec<f64> = Vec::new();
-    let mut overlap = zeros(k);
-    let mut produced = Vec::new();
-    let mut offset = 0usize;
-    for &part in parts {
-        let (output, carry, new_overlap) = reference_real_istft(
-            &spectra[offset * width..(offset + part) * width],
-            width,
-            start,
-            n_bins,
-            left,
-            right,
-            output_chunk,
-            &previous_carry,
-            &overlap,
-        );
-        let mut full = output;
-        full.extend_from_slice(&carry);
-        produced.extend_from_slice(&full[previous_carry.len()..]);
-        previous_carry = carry;
-        overlap = new_overlap;
-        offset += part;
-    }
-    produced
-}
-
-/// Catmull-Rom resampling matching the GPU kernel, with zeros before index 0.
-fn cubic_resample_real(stream: &[f64], rate: f64) -> Vec<f64> {
-    let mut out = Vec::new();
-    let mut m = 0usize;
-    loop {
-        let position = m as f64 * rate;
-        if position >= stream.len() as f64 - 2.0 {
-            break;
-        }
-        let j = position.floor();
-        let f = position - j;
-        let j = j as isize;
-        let tap = |index: isize| {
-            if index < 0 || index as usize >= stream.len() {
-                0.0
-            } else {
-                stream[index as usize]
-            }
-        };
-        let p0 = tap(j - 1);
-        let p1 = tap(j);
-        let p2 = tap(j + 1);
-        let p3 = tap(j + 2);
-        let f2 = f * f;
-        let f3 = f2 * f;
-        out.push(
-            0.5 * (p1 * 2.0
-                + (p2 - p0) * f
-                + (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * f2
-                + (p1 * 3.0 - p0 - p2 * 3.0 + p3) * f3),
-        );
-        m += 1;
-    }
-    out
-}
-
-fn assert_resampled_real(actual: &[f32], expected: &[f64], label: &str) {
-    assert!(
-        actual.len() <= expected.len(),
-        "{label}: {} emitted samples but only {} in the reference",
-        actual.len(),
-        expected.len()
-    );
-    let mut worst = 0.0f64;
-    let mut worst_at = 0;
-    for (index, &value) in expected.iter().take(actual.len()).enumerate() {
-        let error = (actual[index] as f64 - value).abs();
-        if error > worst {
-            worst = error;
-            worst_at = index;
-        }
-    }
-    assert!(
-        worst < 5e-3,
-        "{label}: max error {worst:e} at resampled sample {worst_at}"
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn expected_real_resampled(
-    samples: &[f32],
-    width: usize,
-    start: usize,
-    n_bins: usize,
-    left: usize,
-    right: usize,
-    output_chunk: usize,
-    parts: &[usize],
-    rate: f64,
-) -> Vec<f64> {
-    let produced = reference_real_produced(
-        &complex_f64(samples),
-        width,
-        start,
-        n_bins,
-        left,
-        right,
-        output_chunk,
-        parts,
-    );
-    cubic_resample_real(&produced, rate)
-}
-
-#[test]
-fn real_istft_resamples_the_output() {
-    let Some((device, queue)) = setup() else {
-        return;
-    };
-    // (width, start, n_bins, left, right, output_chunk, rows, rate)
-    let configs = [
-        (
-            64usize, 0usize, 20usize, 7usize, 7usize, 16usize, 6usize, 0.5f64,
-        ),
-        (128, 10, 40, 0, 0, 8, 8, 1.3),
-        (32, 0, 17, 0, 0, 32, 6, 2.5),
-        (50, 3, 17, 5, 4, 11, 10, 0.75),
-        (96, 40, 9, 11, 12, 5, 8, 1.7),
-        (40, 18, 9, 3, 2, 7, 4, 0.999),
-    ];
-
-    for (width, start, n_bins, left, right, output_chunk, rows, rate) in configs {
-        let samples = f32_samples(rows * width * 2);
-        let mut processor =
-            RealIstft::new(&device, start, n_bins, left, right, output_chunk, rate).unwrap();
-        let actual = run_real_istft(&device, &queue, &mut processor, &samples, width, rows);
-        let expected = expected_real_resampled(
-            &samples,
-            width,
-            start,
-            n_bins,
-            left,
-            right,
-            output_chunk,
-            &[rows],
-            rate,
-        );
-        assert_resampled_real(
-            &actual,
-            &expected,
-            &format!("rate={rate} w={width} n={n_bins}"),
-        );
-    }
-}
-
-#[test]
-fn real_istft_resample_phase_continues_across_calls() {
-    let Some((device, queue)) = setup() else {
-        return;
-    };
-    let (width, start, n_bins, left, right, output_chunk) =
-        (64usize, 0usize, 20usize, 7usize, 7usize, 16usize);
-    let rows = 10usize;
-    let parts = [4usize, 2, 4];
-    let rate = 0.7f64;
-
-    let samples = f32_samples(rows * width * 2);
-    let mut processor =
-        RealIstft::new(&device, start, n_bins, left, right, output_chunk, rate).unwrap();
-
-    let mut combined = Vec::new();
-    let mut offset = 0usize;
-    for &part in &parts {
-        let call_samples = &samples[offset * width * 2..(offset + part) * width * 2];
-        let actual = run_real_istft(&device, &queue, &mut processor, call_samples, width, part);
-        combined.extend_from_slice(&actual);
-        offset += part;
-    }
-
-    let expected = expected_real_resampled(
-        &samples,
-        width,
-        start,
-        n_bins,
-        left,
-        right,
-        output_chunk,
-        &parts,
-        rate,
-    );
-    assert_resampled_real(&combined, &expected, "resampled calls");
-}
-
-#[test]
-fn real_istft_rejects_invalid_rates() {
-    let Some((device, _queue)) = setup() else {
-        return;
-    };
-    for rate in [0.0f64, -1.0, f64::NAN, f64::INFINITY] {
-        let err = RealIstft::new(&device, 0, 3, 0, 0, 8, rate).unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidParameter { name: "rate", .. }),
-            "rate {rate}: unexpected error {err}"
-        );
-    }
 }

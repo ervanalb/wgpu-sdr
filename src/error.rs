@@ -9,6 +9,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// The processor was flushed and must be reset before accepting more input.
+    StreamFinished,
+
     /// The requested chunk size is not a power of two, or is smaller than the
     /// minimum supported size.
     InvalidChunkSize {
@@ -150,6 +153,10 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::StreamFinished => write!(
+                f,
+                "the stream was flushed; call reset_state before encoding more input"
+            ),
             Error::InvalidChunkSize {
                 chunk_size,
                 minimum,

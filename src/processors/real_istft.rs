@@ -21,23 +21,17 @@
 //! even/odd output samples are packed into one complex sequence, transformed,
 //! and unpacked. `S` must be at least 3.
 //!
-//! # Resampling
-//!
-//! `rate` resamples the stream with a Catmull-Rom cubic at positions
-//! `m * rate`: `rate > 1` lowers the output rate, `rate < 1` raises it, and
-//! `rate = 1` compiles the stage out. It runs after the overlap-add. The CPU
-//! retains the `f64` position of the next output and the previous three stream
-//! samples; the kernel evaluates each position as `phi + m * rate` in `f32` and
-//! counts outputs from zero each call.
+//! To change the output sample rate, feed the output through
+//! [`RealResampler`](super::RealResampler).
 //!
 //! # Streaming state
 //!
 //! As with [`Istft`](super::Istft), an instance tracks one stream and requires
 //! an even number of input rows per call. It owns the pending overlap
-//! half-chunk, the previous row's second half, a real output remainder, and the
-//! resampling position and history; [`RealIstft::reset_state`] starts a new
-//! stream. Because the remainder and resampling phase change `output_chunks`,
-//! query [`RealIstft::output_size`] immediately before `encode`.
+//! half-chunk, the previous row's second half, and a real output remainder;
+//! [`RealIstft::reset_state`] starts a new stream. Because the remainder changes
+//! `output_chunks`, query [`RealIstft::output_size`] immediately before
+//! `encode`.
 
 use num_complex::Complex;
 
@@ -94,8 +88,6 @@ pub struct RealIstft {
     overlap: [wgpu::Buffer; 2],
     /// Index of the active buffer in the overlap-state ping-pong pair.
     overlap_active: usize,
-    /// Optional cubic resampler; absent when `rate == 1`.
-    resample: Option<shared::Resampler>,
     /// Output remainder of fewer than `output_chunk` real samples.
     remainder: wgpu::Buffer,
     /// Number of valid samples in `remainder`.
@@ -114,11 +106,6 @@ impl RealIstft {
     /// `left_pad + n_bins + right_pad` is the one-sided synthesis length `S`
     /// and must be at least 3; each pair of input rows then yields `2 * (S -
     /// 1)` real samples. `output_chunk` must be non-zero.
-    ///
-    /// `rate` resamples the output by cubic interpolation at a period of
-    /// `rate` input samples: `rate > 1` lowers the output rate and `rate < 1`
-    /// raises it. Passing `1.0` compiles the resampler out entirely.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
         start_bin: usize,
@@ -126,7 +113,6 @@ impl RealIstft {
         left_pad: usize,
         right_pad: usize,
         output_chunk: usize,
-        rate: f64,
     ) -> Result<Self> {
         let start_bin_u32 = u32::try_from(start_bin).map_err(|_| Error::InvalidParameter {
             name: "start_bin",
@@ -330,7 +316,6 @@ impl RealIstft {
             &overlap_shader(length),
             "wgpu-sdr real istft overlap",
         );
-        let resample = shared::Resampler::new(device, false, false, rate, 0, 0.0)?;
         let fft_stages = shared::build_plain_stage_pipelines(
             device,
             &fft_pl,
@@ -364,7 +349,6 @@ impl RealIstft {
             fft_stages,
             overlap,
             overlap_active: 0,
-            resample,
             remainder,
             carry_len: 0,
             buffer_alignment: limits.buffer_alignment,
@@ -381,23 +365,12 @@ impl RealIstft {
     /// Number of full output rows produced by `input_rows` input rows.
     ///
     /// `input_rows` must be even. Each pair of rows produces one `K`-sample
-    /// chunk before any resampling. Accounts for the persistent remainder and
-    /// resampling phase, which `encode` updates; query this immediately before
-    /// `encode`. When `rate == 1` this is exactly the pre-resampling count.
+    /// chunk. Accounts for the persistent remainder, which `encode` updates;
+    /// query this immediately before `encode`.
     pub fn output_chunks(&self, input_rows: u64) -> u64 {
-        let produced = self.resampled_len(input_rows);
+        let produced = (input_rows / 2).saturating_mul(u64::from(self.length));
         let total = u64::from(self.carry_len).saturating_add(produced);
         total / u64::from(self.output_chunk)
-    }
-
-    /// Samples entering the repacker for `input_rows` input rows, after the
-    /// optional resampler.
-    fn resampled_len(&self, input_rows: u64) -> u64 {
-        let length = (input_rows / 2).saturating_mul(u64::from(self.length));
-        match &self.resample {
-            Some(resample) => resample.resampled_len(length),
-            None => length,
-        }
     }
 
     /// Bytes produced by `input_rows` input rows.
@@ -412,25 +385,16 @@ impl RealIstft {
     ///
     /// [`encode`](Self::encode) takes two such buffers. Each holds one
     /// Bluestein working array of `padded_fft_length` complex samples per input
-    /// row; when `rate != 1` it must additionally hold the resampled output,
-    /// and the returned size is the larger requirement. Both are zero for zero
-    /// rows and may be shared with other processors.
+    /// row. Both are zero for zero rows and may be shared with other
+    /// processors.
     pub fn scratch_size(&self, input_rows: u64) -> u64 {
-        let fft_bytes = input_rows
+        input_rows
             .saturating_mul(u64::from(self.padded_fft_length))
-            .saturating_mul(COMPLEX_F32_BYTES);
-        let resampled_bytes = match &self.resample {
-            Some(resample) => {
-                let length = (input_rows / 2).saturating_mul(u64::from(self.length));
-                resample.max_resampled_len(length).saturating_mul(F32_BYTES)
-            }
-            None => 0,
-        };
-        fft_bytes.max(resampled_bytes)
+            .saturating_mul(COMPLEX_F32_BYTES)
     }
 
-    /// Zero the overlap, remainder, and resampling state so the next call
-    /// starts a new stream.
+    /// Zero the overlap and remainder state so the next call starts a new
+    /// stream.
     ///
     /// Records clears into `encoder`; nothing is submitted. Encode it after
     /// any work whose state update should be discarded and before the next
@@ -439,9 +403,6 @@ impl RealIstft {
         encoder.clear_buffer(&self.overlap[0], 0, None);
         encoder.clear_buffer(&self.overlap[1], 0, None);
         encoder.clear_buffer(&self.remainder, 0, None);
-        if let Some(resample) = &mut self.resample {
-            resample.reset(encoder);
-        }
         self.overlap_active = 0;
         self.carry_len = 0;
     }
@@ -523,33 +484,12 @@ impl RealIstft {
                 .ok_or(Error::AddressOverflow {
                     what: "stream sample count",
                 })?;
-        let resample_count = self.resampled_len(rows);
-        if self.resample.is_some() && input_stream_len > i32::MAX as u64 {
-            return Err(Error::AddressOverflow {
-                what: "stream sample count",
-            });
-        }
-        let input_stream_len_u32 =
-            u32::try_from(input_stream_len).map_err(|_| Error::AddressOverflow {
-                what: "stream sample count",
-            })?;
-        let resample_count_u32 =
-            u32::try_from(resample_count).map_err(|_| Error::AddressOverflow {
-                what: "resampled sample count",
-            })?;
-        let fft_bytes = rows
+        let scratch_bytes = rows
             .checked_mul(u64::from(self.padded_fft_length))
             .and_then(|count| count.checked_mul(COMPLEX_F32_BYTES))
             .ok_or(Error::AddressOverflow {
                 what: "scratch byte length",
             })?;
-        let resampled_bytes =
-            resample_count
-                .checked_mul(F32_BYTES)
-                .ok_or(Error::AddressOverflow {
-                    what: "resampled byte length",
-                })?;
-        let scratch_bytes = fft_bytes.max(resampled_bytes);
         let required_output = expected_chunks
             .checked_mul(u64::from(self.output_chunk))
             .and_then(|count| count.checked_mul(F32_BYTES))
@@ -638,12 +578,6 @@ impl RealIstft {
 
         let active_overlap = self.overlap_active;
         let next_overlap = 1 - active_overlap;
-
-        // Per-call resampler parameters live in a tiny buffer created from CPU
-        // state, keeping batched encodes independent.
-        let resample_params = self.resample.as_ref().map(|resample| {
-            resample.params_buffer(device, input_stream_len_u32, resample_count_u32, [1.0, 0.0])
-        });
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -766,37 +700,14 @@ impl RealIstft {
                 pairs_u32,
                 1,
             );
-
-            // Cubic-resample the stream into the other scratch buffer. At
-            // least one workgroup runs even when no output sample fits, because
-            // the tail is still saved for the next call.
-            if let (Some(resample), Some(params)) = (&self.resample, &resample_params) {
-                let bind = resample.bind_group(
-                    device,
-                    shared::bind_slice(&scratch[0], scratch_bytes),
-                    shared::bind_slice(&scratch[1], scratch_bytes),
-                    params,
-                );
-                pass.set_pipeline(resample.pipeline());
-                pass.set_bind_group(0, &bind, &[]);
-                pass.dispatch_workgroups(shared::Resampler::workgroups(resample_count_u32), 1, 1);
-            }
         }
         self.overlap_active = next_overlap;
-        if let Some(resample) = &mut self.resample {
-            resample.advance(resample_count, input_stream_len);
-        }
 
-        // Repack the reduced real stream into full output rows. With the
-        // resampler present the stream is in the other scratch buffer.
-        let stream_source = if self.resample.is_some() {
-            &scratch[1]
-        } else {
-            &scratch[0]
-        };
+        // Repack the real stream into full output rows.
+        let stream_source = &scratch[0];
         let carried = u64::from(self.carry_len);
         debug_assert_eq!(
-            (carried + resample_count) / u64::from(self.output_chunk),
+            (carried + input_stream_len) / u64::from(self.output_chunk),
             expected_chunks
         );
         self.carry_len = shared::repack_stream(
@@ -808,7 +719,7 @@ impl RealIstft {
             output.buffer(),
             output.offset(),
             carried,
-            resample_count,
+            input_stream_len,
             u64::from(self.output_chunk),
         );
         Ok(())
@@ -1064,16 +975,6 @@ mod tests {
             validate(&postprocess_shader(k, half, padded));
             validate(&overlap_shader(k));
             validate(&shared::bluestein_multiply_shader(padded, WORKGROUP_SIZE));
-            for rate in [0.5f64, 1.3, 2.5] {
-                validate(&shared::resample_shader(
-                    false,
-                    false,
-                    rate as f32,
-                    0,
-                    0.0,
-                    WORKGROUP_SIZE,
-                ));
-            }
 
             for stage in plan.fft_plan().stages() {
                 validate(&crate::kernels::render_plain_stage(

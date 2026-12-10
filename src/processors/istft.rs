@@ -4,8 +4,7 @@
 //! [`Stft`](super::Stft)) into a complex-baseband time signal at a reduced
 //! sample rate. It selects a contiguous bin range, inverse-transforms each row
 //! with Bluestein's algorithm, overlap-adds adjacent rows, optionally applies a
-//! frequency shift and cubic resampling, and repacks the stream into fixed-size
-//! output rows.
+//! frequency shift, and repacks the stream into fixed-size output rows.
 //!
 //! # Definition
 //!
@@ -45,17 +44,11 @@
 //! retains the phase of the next sample as an `f64` angle; each call builds its
 //! starting phasor and advances the angle by `omega` times the number of
 //! samples produced. The kernel evaluates each sample's phasor from a
-//! fixed-point cycle increment. The multiply is fused into the overlap kernel,
-//! or into the resampler when `rate != 1`. `omega = 0` compiles it out.
+//! fixed-point cycle increment. The multiply is fused into the overlap kernel.
+//! `omega = 0` compiles it out.
 //!
-//! # Resampling
-//!
-//! `rate` resamples the stream with a Catmull-Rom cubic at positions
-//! `m * rate`: `rate > 1` lowers the output rate, `rate < 1` raises it, and
-//! `rate = 1` compiles the stage out. It runs after the overlap-add and the
-//! frequency shift. The CPU retains the `f64` position of the next output and
-//! the previous three stream samples; the kernel evaluates each position as
-//! `phi + m * rate` in `f32` and counts outputs from zero each call.
+//! To change the output sample rate, feed the output through
+//! [`Resampler`](super::Resampler).
 //!
 //! # Streaming state
 //!
@@ -64,9 +57,8 @@
 //!
 //! - `(s, d)`: the pending first half of the next output chunk and the previous
 //!   row's second half, `K / 2` samples each,
-//! - a remainder of fewer than `M` samples from output repacking,
-//! - the frequency-shift phase, and
-//! - the resampling position and three-sample history.
+//! - a remainder of fewer than `M` samples from output repacking, and
+//! - the frequency-shift phase.
 //!
 //! With full-band input and `M = K`, the output is delayed by one chunk: the
 //! first chunk is the STFT's implicit silence prefix and the last input chunk
@@ -133,8 +125,6 @@ pub struct Istft {
     overlap_active: usize,
     /// Optional output frequency shift; absent when `omega == 0`.
     shift: Option<ShiftState>,
-    /// Optional cubic resampler; absent when `rate == 1`.
-    resample: Option<shared::Resampler>,
     /// Output remainder of fewer than `M` samples.
     remainder: wgpu::Buffer,
     /// Number of valid samples in `remainder`.
@@ -158,13 +148,7 @@ struct ShiftState {
     phase: f64,
     /// Frequency shift in radians per output sample.
     omega: f64,
-    /// Overlap-add kernel with the phasor multiply fused in. Present only when
-    /// there is no resampler; otherwise the shift is fused into the resampler.
-    overlap: Option<ShiftOverlap>,
-}
-
-#[derive(Debug)]
-struct ShiftOverlap {
+    /// Overlap-add kernel with the phasor multiply fused in.
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
 }
@@ -204,11 +188,6 @@ impl Istft {
     /// sample: when non-zero, the output stream is multiplied by
     /// `exp(j * omega * n)`, where `n` counts output samples across calls.
     /// Passing `0.0` compiles the shift out entirely.
-    ///
-    /// `rate` resamples the output by cubic interpolation at a period of
-    /// `rate` input samples: `rate > 1` lowers the output rate and `rate < 1`
-    /// raises it. Passing `1.0` compiles the resampler out entirely.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
         start_bin: usize,
@@ -217,7 +196,6 @@ impl Istft {
         right_pad: usize,
         output_chunk: usize,
         omega: f32,
-        rate: f64,
     ) -> Result<Self> {
         if !omega.is_finite() {
             return Err(Error::InvalidParameter {
@@ -413,48 +391,34 @@ impl Istft {
             &overlap_shader(length),
             "wgpu-sdr istft overlap",
         );
-        // The frequency shift is fused into the overlap kernel only when there
-        // is no resampler; otherwise the resampler applies it.
+        // The frequency shift is fused into a second overlap-add kernel.
         let shift = if omega == 0.0 {
             None
         } else {
-            let overlap = if rate == 1.0 {
-                let phase = shift_phase(omega);
-                let layout = shared::create_bind_group_layout(
-                    device,
-                    "wgpu-sdr istft shifted overlap bind group layout",
-                    &[read, write, read, write, read],
-                );
-                let pipeline_layout = shared::create_pipeline_layout(
-                    device,
-                    "wgpu-sdr istft shifted overlap pipeline layout",
-                    &layout,
-                );
-                let pipeline = shared::create_pipeline(
-                    device,
-                    &pipeline_layout,
-                    &overlap_shader_shifted(length, phase.step, phase.residual),
-                    "wgpu-sdr istft shifted overlap",
-                );
-                Some(ShiftOverlap { layout, pipeline })
-            } else {
-                None
-            };
+            let phase = shift_phase(omega);
+            let layout = shared::create_bind_group_layout(
+                device,
+                "wgpu-sdr istft shifted overlap bind group layout",
+                &[read, write, read, write, read],
+            );
+            let pipeline_layout = shared::create_pipeline_layout(
+                device,
+                "wgpu-sdr istft shifted overlap pipeline layout",
+                &layout,
+            );
+            let pipeline = shared::create_pipeline(
+                device,
+                &pipeline_layout,
+                &overlap_shader_shifted(length, phase.step, phase.residual),
+                "wgpu-sdr istft shifted overlap",
+            );
             Some(ShiftState {
                 phase: 0.0,
                 omega: f64::from(omega),
-                overlap,
+                layout,
+                pipeline,
             })
         };
-        let shift_split = shift_phase(omega);
-        let resample = shared::Resampler::new(
-            device,
-            true,
-            omega != 0.0,
-            rate,
-            shift_split.step,
-            shift_split.residual,
-        )?;
         let fft_stages = shared::build_plain_stage_pipelines(
             device,
             &fft_pl,
@@ -485,7 +449,6 @@ impl Istft {
             overlap,
             overlap_active: 0,
             shift,
-            resample,
             remainder,
             carry_len: 0,
             buffer_alignment: limits.buffer_alignment,
@@ -502,23 +465,12 @@ impl Istft {
     /// Number of full output rows produced by `input_rows` input rows.
     ///
     /// `input_rows` must be even. Each pair of rows produces one `K`-sample
-    /// chunk before any resampling. Accounts for the persistent remainder and
-    /// resampling phase, which `encode` updates; query this immediately before
-    /// `encode`. When `rate == 1` this is exactly the pre-resampling count.
+    /// chunk. Accounts for the persistent remainder, which `encode` updates;
+    /// query this immediately before `encode`.
     pub fn output_chunks(&self, input_rows: u64) -> u64 {
-        let produced = self.resampled_len(input_rows);
+        let produced = (input_rows / 2).saturating_mul(u64::from(self.length));
         let total = u64::from(self.carry_len).saturating_add(produced);
         total / u64::from(self.output_chunk)
-    }
-
-    /// Samples entering the repacker for `input_rows` input rows, after the
-    /// optional resampler.
-    fn resampled_len(&self, input_rows: u64) -> u64 {
-        let length = (input_rows / 2).saturating_mul(u64::from(self.length));
-        match &self.resample {
-            Some(resample) => resample.resampled_len(length),
-            None => length,
-        }
     }
 
     /// Bytes produced by `input_rows` input rows.
@@ -533,27 +485,16 @@ impl Istft {
     ///
     /// [`encode`](Self::encode) takes two such buffers. Each holds one
     /// Bluestein working array of `padded_fft_length` complex samples per input
-    /// row; when `rate != 1` it must additionally hold the resampled output,
-    /// and the returned size is the larger requirement. Both are zero for zero
-    /// rows and may be shared with other processors.
+    /// row. Both are zero for zero rows and may be shared with other
+    /// processors.
     pub fn scratch_size(&self, input_rows: u64) -> u64 {
-        let fft_bytes = input_rows
+        input_rows
             .saturating_mul(u64::from(self.padded_fft_length))
-            .saturating_mul(COMPLEX_F32_BYTES);
-        let resampled_bytes = match &self.resample {
-            Some(resample) => {
-                let length = (input_rows / 2).saturating_mul(u64::from(self.length));
-                resample
-                    .max_resampled_len(length)
-                    .saturating_mul(COMPLEX_F32_BYTES)
-            }
-            None => 0,
-        };
-        fft_bytes.max(resampled_bytes)
+            .saturating_mul(COMPLEX_F32_BYTES)
     }
 
-    /// Zero the overlap, remainder, frequency-shift, and resampling state so
-    /// the next call starts a new stream.
+    /// Zero the overlap, remainder, and frequency-shift phase state so the
+    /// next call starts a new stream.
     ///
     /// Records clears into `encoder`; nothing is submitted. Encode it after
     /// any work whose state update should be discarded and before the next
@@ -564,9 +505,6 @@ impl Istft {
         encoder.clear_buffer(&self.remainder, 0, None);
         if let Some(shift) = &mut self.shift {
             shift.phase = 0.0;
-        }
-        if let Some(resample) = &mut self.resample {
-            resample.reset(encoder);
         }
         self.overlap_active = 0;
         self.carry_len = 0;
@@ -650,33 +588,12 @@ impl Istft {
                 .ok_or(Error::AddressOverflow {
                     what: "stream sample count",
                 })?;
-        let resample_count = self.resampled_len(rows);
-        if self.resample.is_some() && input_stream_len > i32::MAX as u64 {
-            return Err(Error::AddressOverflow {
-                what: "stream sample count",
-            });
-        }
-        let input_stream_len_u32 =
-            u32::try_from(input_stream_len).map_err(|_| Error::AddressOverflow {
-                what: "stream sample count",
-            })?;
-        let resample_count_u32 =
-            u32::try_from(resample_count).map_err(|_| Error::AddressOverflow {
-                what: "resampled sample count",
-            })?;
-        let fft_bytes = rows
+        let scratch_bytes = rows
             .checked_mul(u64::from(self.padded_fft_length))
             .and_then(|count| count.checked_mul(COMPLEX_F32_BYTES))
             .ok_or(Error::AddressOverflow {
                 what: "scratch byte length",
             })?;
-        let resampled_bytes =
-            resample_count
-                .checked_mul(COMPLEX_F32_BYTES)
-                .ok_or(Error::AddressOverflow {
-                    what: "resampled byte length",
-                })?;
-        let scratch_bytes = fft_bytes.max(resampled_bytes);
         let required_output = expected_chunks
             .checked_mul(u64::from(self.output_chunk))
             .and_then(|count| count.checked_mul(COMPLEX_F32_BYTES))
@@ -775,34 +692,14 @@ impl Istft {
         let next_overlap = 1 - active_overlap;
 
         // Each call writes its starting phasor into its own buffer, so several
-        // encodes recorded into one submission keep independent values. When
-        // the resampler is present, the phasor travels in its parameter buffer.
-        let start_phasor = self
-            .shift
-            .as_ref()
-            .map(|shift| [shift.phase.cos() as f32, shift.phase.sin() as f32]);
-        let shift_phasor = if self
-            .shift
-            .as_ref()
-            .is_some_and(|shift| shift.overlap.is_some())
-        {
-            start_phasor.map(|phasor| {
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("wgpu-sdr istft shift phasor"),
-                    contents: bytemuck::cast_slice(&phasor),
-                    usage: wgpu::BufferUsages::STORAGE,
-                })
+        // encodes recorded into one submission keep independent values.
+        let shift_phasor = self.shift.as_ref().map(|shift| {
+            let phasor = [shift.phase.cos() as f32, shift.phase.sin() as f32];
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("wgpu-sdr istft shift phasor"),
+                contents: bytemuck::cast_slice(&phasor),
+                usage: wgpu::BufferUsages::STORAGE,
             })
-        } else {
-            None
-        };
-        let resample_params = self.resample.as_ref().map(|resample| {
-            resample.params_buffer(
-                device,
-                input_stream_len_u32,
-                resample_count_u32,
-                start_phasor.unwrap_or([1.0, 0.0]),
-            )
         });
 
         {
@@ -884,8 +781,7 @@ impl Istft {
             // configured, the same kernel also multiplies each stream sample by
             // the call's starting phasor and a within-call phase ramp.
             let overlap_size = (self.length / 2).div_ceil(WORKGROUP_SIZE);
-            let shifted = self.shift.as_ref().and_then(|shift| shift.overlap.as_ref());
-            if let (Some(shift), Some(phasor)) = (shifted, &shift_phasor) {
+            if let (Some(shift), Some(phasor)) = (&self.shift, &shift_phasor) {
                 let overlap = shared::create_bind_group(
                     device,
                     &shift.layout,
@@ -916,42 +812,18 @@ impl Istft {
                 pass.set_bind_group(0, &overlap, &[]);
             }
             pass.dispatch_workgroups(overlap_size, pairs_u32, 1);
-
-            // Cubic-resample the stream into the other scratch buffer. At
-            // least one workgroup runs even when no output sample fits, because
-            // the tail is still saved for the next call.
-            if let (Some(resample), Some(params)) = (&self.resample, &resample_params) {
-                let bind = resample.bind_group(
-                    device,
-                    shared::bind_slice(&scratch[1], scratch_bytes),
-                    shared::bind_slice(&scratch[0], scratch_bytes),
-                    params,
-                );
-                pass.set_pipeline(resample.pipeline());
-                pass.set_bind_group(0, &bind, &[]);
-                pass.dispatch_workgroups(shared::Resampler::workgroups(resample_count_u32), 1, 1);
-            }
         }
         self.overlap_active = next_overlap;
-        if let Some(resample) = &mut self.resample {
-            resample.advance(resample_count, input_stream_len);
-        }
         if let Some(shift) = &mut self.shift {
             shift.phase = (shift.phase + shift.omega * input_stream_len as f64)
                 .rem_euclid(std::f64::consts::TAU);
         }
 
-        // Repack the reduced stream into full M-sample output rows. With the
-        // resampler present the stream is the contents of the other scratch
-        // buffer.
-        let stream_source = if self.resample.is_some() {
-            &scratch[0]
-        } else {
-            &scratch[1]
-        };
+        // Repack the stream into full M-sample output rows.
+        let stream_source = &scratch[1];
         let carried = u64::from(self.carry_len);
         debug_assert_eq!(
-            (carried + resample_count) / u64::from(self.output_chunk),
+            (carried + input_stream_len) / u64::from(self.output_chunk),
             expected_chunks
         );
         self.carry_len = shared::repack_stream(
@@ -963,7 +835,7 @@ impl Istft {
             output.buffer(),
             output.offset(),
             carried,
-            resample_count,
+            input_stream_len,
             u64::from(self.output_chunk),
         );
 
@@ -1267,25 +1139,6 @@ mod tests {
                 shift_phase(0.123).step,
                 shift_phase(0.123).residual,
             ));
-            for rate in [0.5f64, 1.3, 2.5] {
-                let shift = shift_phase(0.123);
-                validate(&shared::resample_shader(
-                    true,
-                    false,
-                    rate as f32,
-                    shift.step,
-                    shift.residual,
-                    WORKGROUP_SIZE,
-                ));
-                validate(&shared::resample_shader(
-                    true,
-                    true,
-                    rate as f32,
-                    shift.step,
-                    shift.residual,
-                    WORKGROUP_SIZE,
-                ));
-            }
 
             for stage in plan.fft_plan().stages() {
                 validate(&crate::kernels::render_plain_stage(

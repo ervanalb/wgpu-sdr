@@ -46,21 +46,23 @@
 //! Run-to-run state (such as the STFT overlap history) lives in a buffer owned
 //! by the processor and is not part of the `encode` signature.
 //!
-//! Seven processors are included. The complex [`Stft`],
+//! Nine processors are included. The complex [`Stft`],
 //! [`ReassignedSpectrogram`], and [`Istft`] share FFT stage rendering,
 //! input readers, and GPU plumbing. The reassigned variant computes two extra
 //! FFTs and emits `[power, time adjustment, frequency adjustment]` cells; the
 //! inverse STFT selects a bin range, inverse-transforms it with an
 //! arbitrary-length Bluestein FFT, overlap-adds the rows, and repacks the
 //! result into fixed-size output chunks; it can also apply an optional
-//! construction-time frequency shift and an optional cubic resampling rate
-//! while producing the output.
+//! construction-time frequency shift while producing the output.
 //!
 //! [`RealStft`] and [`RealIstft`] are the real-signal counterparts: the
 //! former turns real samples into natural-order, one-sided complex spectra and
 //! the latter turns one-sided spectra back into real samples, both with
 //! half-length complex transforms while keeping the complex processors'
 //! framing and overlap behavior.
+//!
+//! [`Resampler`] and [`RealResampler`] change the sample rate of a complex or
+//! real stream by cubic interpolation.
 //!
 //! Two simple, FFT-free processors round out the set: [`RowPowerSum`] reduces
 //! each row of a complex block to its total power, and [`FmDemodulator`] turns
@@ -126,7 +128,7 @@ pub mod slice;
 pub use error::{Error, Result};
 pub use num_complex::Complex;
 pub use processors::{
-    FmDemodulator, Istft, RealIstft, RealStft, ReassignedBin, ReassignedSpectrogram, RowPowerSum,
-    Stft,
+    FmDemodulator, Istft, RealIstft, RealResampler, RealStft, ReassignedBin, ReassignedSpectrogram,
+    Resampler, RowPowerSum, Stft,
 };
 pub use slice::{TypedBufferSlice, TypedElement};

@@ -1,10 +1,10 @@
 //! High-level GPU processors.
 //!
 //! The included processors are [`Stft`], [`ReassignedSpectrogram`],
-//! [`Istft`], [`RealStft`], [`RealIstft`], [`RowPowerSum`], and
-//! [`FmDemodulator`]. They share FFT stage rendering, input readers, buffer
-//! validation, and other low-level plumbing through the private helpers in
-//! this module.
+//! [`Istft`], [`RealStft`], [`RealIstft`], [`Resampler`], [`RealResampler`],
+//! [`RowPowerSum`], and [`FmDemodulator`]. They share FFT stage rendering,
+//! input readers, buffer validation, and other low-level plumbing through the
+//! private helpers in this module.
 //!
 //! A processor owns every GPU resource that does not depend on a particular
 //! input: compiled pipelines, bind-group layouts, twiddle tables, windows, and
@@ -55,6 +55,7 @@ pub mod istft;
 pub mod real_istft;
 pub mod real_stft;
 pub mod reassigned;
+pub mod resampler;
 pub mod row_power;
 mod shared;
 pub mod stft;
@@ -64,5 +65,6 @@ pub use istft::Istft;
 pub use real_istft::RealIstft;
 pub use real_stft::RealStft;
 pub use reassigned::{ReassignedBin, ReassignedSpectrogram};
+pub use resampler::{RealResampler, Resampler};
 pub use row_power::RowPowerSum;
 pub use stft::Stft;

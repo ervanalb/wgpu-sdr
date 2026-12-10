@@ -135,9 +135,9 @@ processors between calls:
 Converts a stream of complex spectra (typically the STFT output) back to a
 complex time-domain signal at a reduced rate. Construction parameters are the
 selected bin range `start_bin..start_bin + N`, left/right zero padding `L` and
-`R`, the output row length `M`, an optional frequency shift `omega` (radians
-per output sample), and an optional resampling period `rate`; the synthesis
-transform length `K = L + N + R` must be even.
+`R`, the output row length `M`, and an optional frequency shift `omega`
+(radians per output sample); the synthesis transform length `K = L + N + R`
+must be even.
 
 For each input row the processor:
 
@@ -173,18 +173,12 @@ reduced modulo `2*pi`. The kernel counts samples from zero within the call and
 evaluates the ramp with a fixed-point cycle increment. Passing `omega = 0`
 compiles the shift out.
 
-When `rate != 1`, the shifted stream is then cubic-resampled (Catmull-Rom) at
-positions `m * rate`, raising the rate for `rate < 1` and lowering it for
-`rate > 1`. The CPU retains the `f64` position of the next output and the last
-three stream samples so cubic windows cross call boundaries; the kernel
-evaluates each position as `phi + m * rate` in `f32`, counting from zero each
-call. Passing `rate = 1` compiles this stage out.
+The persistent overlap-add, remainder, and shift-phase state live in
+processor-owned buffers; `Istft::reset_state` starts a new stream. Because the
+remainder changes `output_chunks`, query `Istft::output_size(rows)` (or
+`output_chunks(rows)`) immediately before `encode`.
 
-The persistent overlap-add, remainder, shift-phase, and resampling state live
-in processor-owned buffers; `Istft::reset_state` starts a new stream.
-Because the remainder and resampling phase change `output_chunks`, query
-`Istft::output_size(rows)` (or `output_chunks(rows)`) immediately before
-`encode`.
+For a different output sample rate, feed the result through `Resampler`.
 
 Buffer contract for `n` input rows (`n` even; all slices must not alias):
 
@@ -227,17 +221,33 @@ one-sided spectrum, zero-padded, extended to the full Hermitian spectrum, and
 inverse transformed with a length-`S - 1` complex inverse FFT. The number of
 input rows per call must be even.
 
-An optional `rate` cubic-resamples (Catmull-Rom) the real output at positions
-`m * rate` before repacking: `rate > 1` lowers the output rate and `rate < 1`
-raises it, and `rate = 1` compiles the stage out. The `f64` position and a
-three-sample history are retained across calls so interpolation windows cross
-call boundaries.
-
 | buffer  | shape | usage |
 |---------|-------|-------|
 | input   | `[n, input_width, 1]` | `STORAGE` |
 | output  | `[output_chunks(n), M, 1]` real `f32` | `COPY_DST` (assembled by buffer copies) |
 | scratch | two distinct buffers, each `RealIstft::scratch_size(n)` | `STORAGE | COPY_SRC` |
+
+For a different output sample rate, feed the result through `RealResampler`.
+
+### Real resampler — `RealResampler`
+
+Resamples a real `f32` stream by Catmull-Rom cubic interpolation at a fixed
+period `rate` input samples: `rate > 1` lowers the sample rate and `rate < 1`
+raises it. Input may have any shape; output is shaped `[output_len, 1, 1]`.
+The processor retains the `f64` position of the next output and the previous
+three input samples across calls; `output_len` and `flush_len` report the exact
+output sizes. `flush` emits the withheld end-of-stream outputs with the stream
+zero-padded after its last sample, and finalizes the stream.
+
+| buffer | shape | usage |
+|--------|-------|-------|
+| input  | any | `STORAGE` |
+| output | `[output_len(n), 1, 1]` (or `[flush_len(), 1, 1]`) | `STORAGE` |
+
+### Complex resampler — `Resampler`
+
+The complex counterpart of `RealResampler`, operating on `Complex<f32>`
+samples. It has the same streaming and output-shape contract.
 
 ### Row power sum — `RowPowerSum`
 
@@ -329,14 +339,15 @@ cargo test
 Unit tests pin the FFT plan against a direct DFT and validate every generated
 WGSL module with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga).
 
-Integration tests run the STFT, reassigned spectrogram, inverse STFT, and real
-processors end to end on any available wgpu adapter (native or software) and
-compare against independent host references. The reassigned tests also check
-that fractional tones, impulses, and STFT power land where they should, and the
-inverse-STFT tests include full-band reconstruction plus chunk-carry and
-resampling continuation across calls. Tests skip automatically when no adapter
-is available. Headless Linux works with Mesa's llvmpipe through wgpu's GL
-backend.
+Integration tests run the STFT, reassigned spectrogram, inverse STFT, real
+processors, and resamplers end to end on any available wgpu adapter (native or
+software) and compare against independent host references. The reassigned tests
+also check that fractional tones, impulses, and STFT power land where they
+should; the inverse-STFT tests include full-band reconstruction plus
+chunk-carry continuation across calls, and the resampler tests cover
+streaming, cross-call history, and flushing. Tests skip automatically when no
+adapter is available. Headless Linux works with Mesa's llvmpipe through wgpu's
+GL backend.
 
 The crate itself compiles for `wasm32-unknown-unknown`:
 
