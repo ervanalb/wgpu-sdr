@@ -1,13 +1,14 @@
-//! In-house FFT planning for power-of-two complex transforms.
+//! In-house FFT planning for complex transforms.
 //!
-//! The GPU FFT is a Stockham autosort radix-4/2 decimation-in-frequency
+//! Power-of-two lengths use a Stockham autosort radix-4/2 decimation-in-frequency
 //! pipeline. A plan decomposes an `N`-point transform into a sequence of
 //! radix-4 stages, followed by a single radix-2 stage when `log2(N)` is odd.
 //! Every stage reads one buffer and writes another, so no bit-reversal pass
 //! and no inter-stage barriers are required.
 //!
-//! The plan is independent of the shader templating layer; [`crate::kernels`]
-//! turns it into WGSL.
+//! Arbitrary lengths use [`BluesteinPlan`], which turns an `n`-point DFT into
+//! a power-of-two convolution evaluated with the same Stockham stages. Both
+//! paths are planned on the host; [`crate::kernels`] turns the plans into WGSL.
 //!
 //! # Layout
 //!
@@ -16,6 +17,8 @@
 //! `exp(-2*pi*i*j/N)` with the same interleaved layout.
 
 use std::f64::consts::TAU;
+
+use num_complex::Complex;
 
 use crate::error::{Error, Result};
 
@@ -129,6 +132,215 @@ impl FftPlan {
     /// Twiddle factors as interleaved complex `f32`s.
     pub fn twiddles(&self) -> &[f32] {
         &self.twiddles
+    }
+}
+
+/// Direction of a discrete Fourier transform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FftDirection {
+    /// Forward transform, using `exp(-2 pi i n k / N)`.
+    Forward,
+    /// Inverse transform, using `exp(+2 pi i n k / N)` without the `1 / N`
+    /// normalization.
+    Inverse,
+}
+
+impl FftDirection {
+    fn chirp_sign(self) -> f64 {
+        match self {
+            FftDirection::Forward => -1.0,
+            FftDirection::Inverse => 1.0,
+        }
+    }
+}
+
+/// Host-side Bluestein plan for an arbitrary-length DFT.
+///
+/// Bluestein's algorithm turns an `n`-point DFT into a circular convolution of
+/// length `m = next_power_of_two(2n - 1)`, which is evaluated with the
+/// in-house power-of-two Stockham FFT. The plan holds the pre- and post-chirp
+/// tables and the forward FFT of the convolution kernel; [`crate::kernels`]
+/// and processors turn those into GPU passes.
+///
+/// The [`FftDirection::Inverse`] plan computes the unnormalized inverse
+/// transform. That matches the forward STFT's `1 / chunk_size` scaling, so an
+/// unnormalized inverse of an STFT frame reconstructs its windowed time
+/// samples.
+///
+/// # GPU layout
+///
+/// All tables are interleaved complex `f32` arrays:
+///
+/// - `pre_chirp` has `n` entries and multiplies the zero-padded input,
+/// - `post_chirp` has `n` entries, includes the `1 / m` convolution scale, and
+///   multiplies the conjugated convolution result,
+/// - `kernel_fft` has `m` entries and is the forward FFT of the circular
+///   conjugate-chirp kernel, used for the pointwise multiply.
+#[derive(Debug, Clone)]
+pub struct BluesteinPlan {
+    n: u32,
+    m: u32,
+    direction: FftDirection,
+    fft: FftPlan,
+    pre_chirp: Vec<f32>,
+    post_chirp: Vec<f32>,
+    kernel_fft: Vec<f32>,
+}
+
+impl BluesteinPlan {
+    /// Build a Bluestein plan for an `n`-point DFT.
+    ///
+    /// `n` must be at least 2. The convolution length is
+    /// `next_power_of_two(2n - 1)`.
+    pub fn new(n: usize, direction: FftDirection) -> Result<Self> {
+        if n < 2 {
+            return Err(Error::InvalidTransformLength {
+                length: n,
+                minimum: 2,
+            });
+        }
+        let doubled = n
+            .checked_mul(2)
+            .and_then(|value| value.checked_sub(1))
+            .ok_or(Error::AddressOverflow {
+                what: "Bluestein padding length",
+            })?;
+        let m = doubled
+            .checked_next_power_of_two()
+            .ok_or(Error::AddressOverflow {
+                what: "Bluestein convolution length",
+            })?;
+        let n_u32 = u32::try_from(n).map_err(|_| Error::AddressOverflow {
+            what: "Bluestein transform length",
+        })?;
+        let m_u32 = u32::try_from(m).map_err(|_| Error::AddressOverflow {
+            what: "Bluestein convolution length",
+        })?;
+        let fft = FftPlan::new(m_u32)?;
+
+        let sign = direction.chirp_sign();
+        let inverse_m = 1.0 / m as f64;
+        let period = 2u128 * n as u128;
+        let chirp: Vec<Complex<f64>> = (0..n)
+            .map(|i| {
+                let reduced = (i as u128 * i as u128) % period;
+                let angle = sign * std::f64::consts::PI * reduced as f64 / n as f64;
+                Complex::new(angle.cos(), angle.sin())
+            })
+            .collect();
+
+        let pre_chirp = chirp
+            .iter()
+            .flat_map(|c| [c.re as f32, c.im as f32])
+            .collect();
+        let post_chirp = chirp
+            .iter()
+            .flat_map(|c| [(c.re * inverse_m) as f32, (c.im * inverse_m) as f32])
+            .collect();
+
+        // Circular conjugate-chirp kernel, mirrored so that the linear
+        // convolution of length 2n - 1 fits in m samples.
+        let mut kernel = vec![Complex::new(0.0, 0.0); m];
+        for (i, c) in chirp.iter().enumerate() {
+            let conjugate = c.conj();
+            kernel[i] = conjugate;
+            if i > 0 {
+                kernel[m - i] = conjugate;
+            }
+        }
+        fft_f64(&mut kernel);
+        let kernel_fft = kernel
+            .iter()
+            .flat_map(|c| [c.re as f32, c.im as f32])
+            .collect();
+
+        Ok(Self {
+            n: n_u32,
+            m: m_u32,
+            direction,
+            fft,
+            pre_chirp,
+            post_chirp,
+            kernel_fft,
+        })
+    }
+
+    /// Transform length `n`.
+    pub const fn n(&self) -> u32 {
+        self.n
+    }
+
+    /// Convolution length `m`, a power of two.
+    pub const fn m(&self) -> u32 {
+        self.m
+    }
+
+    /// Transform direction.
+    pub const fn direction(&self) -> FftDirection {
+        self.direction
+    }
+
+    /// Power-of-two plan for the internal `m`-point FFTs.
+    pub fn fft_plan(&self) -> &FftPlan {
+        &self.fft
+    }
+
+    /// Pre-chirp table: `n` interleaved complex `f32`s.
+    pub fn pre_chirp(&self) -> &[f32] {
+        &self.pre_chirp
+    }
+
+    /// Post-chirp table, including the `1 / m` convolution scale: `n`
+    /// interleaved complex `f32`s.
+    pub fn post_chirp(&self) -> &[f32] {
+        &self.post_chirp
+    }
+
+    /// Forward FFT of the convolution kernel: `m` interleaved complex `f32`s.
+    pub fn kernel_fft(&self) -> &[f32] {
+        &self.kernel_fft
+    }
+}
+
+/// In-place forward FFT of a power-of-two length in `f64`.
+///
+/// This exists to precompute Bluestein tables with independent, higher
+/// precision arithmetic. GPU work uses the Stockham stage kernels.
+fn fft_f64(buffer: &mut [Complex<f64>]) {
+    let n = buffer.len();
+    debug_assert!(n.is_power_of_two());
+    if n < 2 {
+        return;
+    }
+
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            buffer.swap(i, j);
+        }
+    }
+
+    let mut len = 2;
+    while len <= n {
+        let angle = -TAU / len as f64;
+        let step = Complex::new(angle.cos(), angle.sin());
+        for start in (0..n).step_by(len) {
+            let mut w = Complex::new(1.0, 0.0);
+            for k in 0..len / 2 {
+                let u = buffer[start + k];
+                let v = buffer[start + k + len / 2] * w;
+                buffer[start + k] = u + v;
+                buffer[start + k + len / 2] = u - v;
+                w *= step;
+            }
+        }
+        len <<= 1;
     }
 }
 
@@ -312,5 +524,76 @@ mod tests {
             assert!((plan.twiddles()[2 * j] - angle.cos() as f32).abs() < 1e-6);
             assert!((plan.twiddles()[2 * j + 1] - angle.sin() as f32).abs() < 1e-6);
         }
+    }
+
+    fn deinterleave(values: &[f32]) -> Vec<Complex<f64>> {
+        values
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| Complex::new(pair[0] as f64, pair[1] as f64))
+            .collect()
+    }
+
+    /// Execute the same convolution the GPU kernels perform, using the plan's
+    /// tables and a host power-of-two FFT.
+    fn bluestein_from_tables(plan: &BluesteinPlan, input: &[Complex<f64>]) -> Vec<Complex<f64>> {
+        let n = plan.n() as usize;
+        let m = plan.m() as usize;
+        assert_eq!(input.len(), n);
+        let pre = deinterleave(plan.pre_chirp());
+        let post = deinterleave(plan.post_chirp());
+        let kernel = deinterleave(plan.kernel_fft());
+
+        let mut work = vec![Complex::new(0.0, 0.0); m];
+        for i in 0..n {
+            work[i] = input[i] * pre[i];
+        }
+        fft_f64(&mut work);
+        for i in 0..m {
+            work[i] = (work[i] * kernel[i]).conj();
+        }
+        fft_f64(&mut work);
+        (0..n).map(|i| work[i].conj() * post[i]).collect()
+    }
+
+    #[test]
+    fn bluestein_matches_the_direct_dft() {
+        let lengths = [2usize, 3, 4, 5, 7, 8, 9, 16, 17, 31, 64, 100, 127, 150, 255];
+        for n in lengths {
+            for direction in [FftDirection::Forward, FftDirection::Inverse] {
+                let plan = BluesteinPlan::new(n, direction).unwrap();
+                assert_eq!(plan.n() as usize, n);
+                assert_eq!(plan.m() as usize, (2 * n - 1).next_power_of_two());
+
+                let input: Vec<Complex<f64>> = (0..n)
+                    .map(|i| {
+                        let t = i as f64;
+                        Complex::new((0.7 * t).sin(), (0.31 * t * t).cos())
+                    })
+                    .collect();
+
+                let mut planner = FftPlanner::<f64>::new();
+                let mut expected = input.clone();
+                match direction {
+                    FftDirection::Forward => planner.plan_fft_forward(n).process(&mut expected),
+                    FftDirection::Inverse => planner.plan_fft_inverse(n).process(&mut expected),
+                }
+
+                let actual = bluestein_from_tables(&plan, &input);
+                for (k, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                    assert!(
+                        (a.re - e.re).abs() < 1e-3 && (a.im - e.im).abs() < 1e-3,
+                        "n = {n}, {direction:?}, sample {k}: got {a}, expected {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bluestein_rejects_short_lengths() {
+        assert!(BluesteinPlan::new(0, FftDirection::Forward).is_err());
+        assert!(BluesteinPlan::new(1, FftDirection::Forward).is_err());
     }
 }

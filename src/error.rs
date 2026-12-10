@@ -18,6 +18,23 @@ pub enum Error {
         minimum: usize,
     },
 
+    /// The requested transform length is smaller than the minimum supported
+    /// size.
+    InvalidTransformLength {
+        /// The rejected length.
+        length: usize,
+        /// The minimum supported length.
+        minimum: usize,
+    },
+
+    /// A processor configuration parameter is invalid.
+    InvalidParameter {
+        /// Parameter name.
+        name: &'static str,
+        /// Why the value was rejected.
+        reason: &'static str,
+    },
+
     /// The device cannot run the processor's fixed compute workgroup size.
     InvalidWorkgroupSize {
         /// The rejected size.
@@ -129,6 +146,13 @@ impl fmt::Display for Error {
                 f,
                 "invalid chunk size {chunk_size}: expected a power of two >= {minimum}"
             ),
+            Error::InvalidTransformLength { length, minimum } => write!(
+                f,
+                "invalid transform length {length}: expected at least {minimum}"
+            ),
+            Error::InvalidParameter { name, reason } => {
+                write!(f, "invalid {name}: {reason}")
+            }
             Error::InvalidWorkgroupSize {
                 workgroup_size,
                 maximum,
