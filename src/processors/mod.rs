@@ -1,9 +1,9 @@
 //! High-level GPU processors.
 //!
-//! The included processors are [`Stft`], [`ReassignedSpectrogram`], and
-//! [`Channelizer`]. They share FFT stage rendering, input readers, buffer
-//! validation, and other low-level plumbing through the private helpers in
-//! this module.
+//! The included processors are [`Stft`], [`ReassignedSpectrogram`],
+//! [`Channelizer`], [`RowPowerSum`], and [`FmDemodulator`]. They share FFT
+//! stage rendering, input readers, buffer validation, and other low-level
+//! plumbing through the private helpers in this module.
 //!
 //! A processor owns every GPU resource that does not depend on a particular
 //! input: compiled pipelines, bind-group layouts, twiddle tables, windows, and
@@ -50,10 +50,14 @@
 //! to the bound slice.
 
 pub mod channelizer;
+pub mod fm;
 pub mod reassigned;
+pub mod row_power;
 mod shared;
 pub mod stft;
 
 pub use channelizer::Channelizer;
+pub use fm::FmDemodulator;
 pub use reassigned::{ReassignedBin, ReassignedSpectrogram};
+pub use row_power::RowPowerSum;
 pub use stft::Stft;

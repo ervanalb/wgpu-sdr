@@ -176,6 +176,38 @@ Buffer contract for `n` input rows (`n` even; all slices must not alias):
 | output  | `[output_chunks(n), M, 1]` | `COPY_DST` (assembled by buffer copies) |
 | scratch | two distinct buffers, each `Channelizer::scratch_size(n)` | `STORAGE | COPY_SRC` |
 
+### Row power sum — `RowPowerSum`
+
+Collapses a two-dimensional block of complex `f32` samples to one real value
+per row: the sum of the per-sample power `|x|^2 = re^2 + im^2` across the row.
+It is stateless and needs no scratch memory; a single dispatch handles all
+rows with one workgroup per row.
+
+Buffer contract (`r` rows of width `w`, both against `STORAGE` usage):
+
+| buffer | shape | bytes |
+|--------|-------|-------|
+| input  | `[r, w, 1]` (`w >= 1`) | `r * w * 8` |
+| output | `[r, 1, 1]` | `r * 4` |
+
+### FM demodulator — `FmDemodulator`
+
+Turns a complex `f32` baseband stream into real frequency-deviation samples
+using `y[n] = wrap(arg(x[n]) - arg(x[n-1]) - omega_e) / omega_max`, where
+`wrap` folds the phase difference into `[-pi, pi]`. `omega_e` (tuning error)
+and `omega_max` (maximum deviation, e.g. `pi` for full-channel modulation) are
+fixed at construction.
+
+Input may have any shape and the output must match it; both are processed as
+raveled data. The processor retains one scalar of state, `arg(x[n-1])`,
+starting at zero, so consecutive calls continue the stream.
+`FmDemodulator::reset_state` starts a new stream.
+
+| buffer | shape | usage |
+|--------|-------|-------|
+| input  | any | `STORAGE` |
+| output | same as input, `f32` | `STORAGE` |
+
 ## Example
 
 ```rust,no_run

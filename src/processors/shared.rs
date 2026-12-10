@@ -184,6 +184,55 @@ pub(crate) fn hann_window(chunk_size: u32) -> Vec<f32> {
         .collect()
 }
 
+/// Device limits needed by processors that do not plan an FFT.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KernelLimits {
+    /// Required alignment of caller slice offsets for storage bindings.
+    pub(crate) buffer_alignment: u64,
+    /// Largest number of workgroups a single dispatch dimension accepts.
+    pub(crate) max_workgroups: u32,
+    /// Largest storage-buffer binding the device accepts.
+    pub(crate) max_binding_size: u64,
+}
+
+/// Check the device's fixed workgroup size and return the limits a simple
+/// (non-FFT) processor stores.
+pub(crate) fn kernel_limits(device: &wgpu::Device) -> Result<KernelLimits> {
+    let limits = device.limits();
+    let max_workgroup_size = limits
+        .max_compute_invocations_per_workgroup
+        .min(limits.max_compute_workgroup_size_x);
+    if WORKGROUP_SIZE > max_workgroup_size {
+        return Err(Error::InvalidWorkgroupSize {
+            workgroup_size: WORKGROUP_SIZE,
+            maximum: max_workgroup_size,
+        });
+    }
+    Ok(KernelLimits {
+        buffer_alignment: u64::from(limits.min_storage_buffer_offset_alignment),
+        max_workgroups: limits.max_compute_workgroups_per_dimension,
+        max_binding_size: limits.max_storage_buffer_binding_size,
+    })
+}
+
+/// Lay `workgroups` workgroups out across the `x` and `y` dispatch
+/// dimensions.
+///
+/// Each dimension can address at most `maximum` workgroups, so large
+/// dispatches are split into several `y` rows. The shaders linearize with
+/// `workgroup_id.y * num_workgroups.x + workgroup_id.x`.
+pub(crate) fn split_dispatch(workgroups: u64, maximum: u32) -> Result<(u32, u32)> {
+    let maximum = u64::from(maximum);
+    let x = workgroups.min(maximum).max(1);
+    let y = workgroups.div_ceil(x);
+    if y > maximum || x * y > u64::from(u32::MAX) {
+        return Err(Error::AddressOverflow {
+            what: "dispatch size",
+        });
+    }
+    Ok((x as u32, y as u32))
+}
+
 /// Create a buffer initialized from raw bytes.
 pub(crate) fn storage_buffer(
     device: &wgpu::Device,

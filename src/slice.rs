@@ -24,6 +24,11 @@ impl<T> TypedElement for Complex<T> {
     const BYTE_SIZE: u64 = 2 * core::mem::size_of::<T>() as u64;
 }
 
+impl TypedElement for f32 {
+    /// One scalar: a real output sample or an accumulated power.
+    const BYTE_SIZE: u64 = core::mem::size_of::<f32>() as u64;
+}
+
 impl TypedElement for [f32; 3] {
     /// Three `f32`s: the reassigned spectrogram's power, time adjustment, and
     /// frequency adjustment.
