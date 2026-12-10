@@ -1,31 +1,28 @@
 //! Real-output channelizer processor.
 //!
 //! [`RealChannelizer`] is the complex-to-real counterpart of
-//! [`Channelizer`](super::Channelizer). It takes complex spectra (typically the
-//! output of [`RealStft`](super::RealStft) or [`Stft`](super::Stft) of a real
-//! signal), selects a bin range, overlap-adds adjacent rows, and produces real
-//! `f32` time samples.
+//! [`Channelizer`](super::Channelizer). It takes one-sided complex spectra
+//! (typically the output of [`RealStft`](super::RealStft)), selects a bin
+//! range, overlap-adds adjacent rows, and produces real `f32` time samples.
 //!
-//! Construction parameters and the bin selection, DC-shift removal, padding,
-//! overlap-add, and output repacking are identical to
-//! [`Channelizer`](super::Channelizer). The only change is the inverse
-//! transform: the length-`K` spectrum is turned into `K` real samples with a
-//! length-`K / 2` complex inverse FFT.
+//! Construction parameters follow the complex channelizer, but bins are
+//! addressed in natural one-sided order (`0` is DC) and the padding describes
+//! the one-sided synthesis lattice: `S = left_pad + n_bins + right_pad` is the
+//! number of non-redundant bins, and each pair of input rows produces
+//! `2 * (S - 1)` real samples. There is no frequency shift and no fftshift to
+//! undo.
 //!
 //! # Complex-to-real transform
 //!
-//! Write `Y` for the length-`K` natural spectrum after undoing the DC shift.
-//! The real output is the real part of the unnormalized inverse DFT of `Y`,
-//! which equals the inverse DFT of the Hermitian spectral component
-//! `(Y[k] + conj(Y[K - k])) / 2`. When the input is a Hermitian spectrum — as
-//! it is for a real signal whose selected band is centered at DC — this is the
-//! exact real inverse transform. For a non-Hermitian input the conjugate part
-//! is discarded, which is the usual complex-to-real projection.
+//! The selected bins are copied into a length-`S` one-sided synthesis spectrum
+//! at offset `left_pad`, zero elsewhere. That spectrum is extended to the full
+//! conjugate-symmetric length-`K = 2 * (S - 1)` spectrum and inverse
+//! transformed; the real part is the output. When the input is a one-sided
+//! spectrum of a real signal this is the exact real inverse transform.
 //!
-//! The transform is evaluated with a length-`K / 2` complex inverse FFT:
+//! The transform is evaluated with a length-`S - 1` complex inverse FFT:
 //! even/odd output samples are packed into one complex sequence, transformed,
-//! and unpacked. `K = left_pad + n_bins + right_pad` must be even and at least
-//! 4.
+//! and unpacked. `S` must be at least 3.
 //!
 //! # Streaming state
 //!
@@ -56,10 +53,13 @@ const F32_BYTES: u64 = 4;
 pub struct RealChannelizer {
     /// First bin after the selected range (`start_bin + n_bins`).
     end_bin: u32,
-    /// Synthesis transform length `L + N + R`.
+    /// Time-domain samples produced per pair of input rows, `2 * (S - 1)`
+    /// where `S` is the one-sided synthesis length.
     length: u32,
     /// Half the synthesis length, the complex inverse transform's size.
     half: u32,
+    /// One-sided synthesis length `S = left_pad + n_bins + right_pad`.
+    one_sided: u32,
     output_chunk: u32,
     /// Power-of-two convolution length used by Bluestein's algorithm.
     padded_fft_length: u32,
@@ -102,9 +102,10 @@ impl RealChannelizer {
     /// Build a real channelizer.
     ///
     /// `start_bin` and `n_bins` select a contiguous, non-wrapping range of
-    /// input bins in DC-centered order. `left_pad + n_bins + right_pad` is the
-    /// synthesis transform length and must be even and at least 4.
-    /// `output_chunk` must be non-zero.
+    /// bins from the input's one-sided, natural-order spectrum (`0` is DC).
+    /// `left_pad + n_bins + right_pad` is the one-sided synthesis length `S`
+    /// and must be at least 3; each pair of input rows then yields `2 * (S -
+    /// 1)` real samples. `output_chunk` must be non-zero.
     pub fn new(
         device: &wgpu::Device,
         start_bin: usize,
@@ -141,22 +142,21 @@ impl RealChannelizer {
                 what: "selected bin range",
             })?;
 
-        let length_usize = left_pad
+        let one_sided_usize = left_pad
             .checked_add(n_bins)
             .and_then(|value| value.checked_add(right_pad))
             .ok_or(Error::AddressOverflow {
-                what: "channelizer transform length",
+                what: "channelizer one-sided length",
             })?;
-        if !length_usize.is_multiple_of(2) || length_usize < 4 {
+        if one_sided_usize < 3 {
             return Err(Error::InvalidParameter {
                 name: "left_pad + n_bins + right_pad",
-                reason: "must be even and at least 4",
+                reason: "must be at least 3",
             });
         }
-        let half_usize = length_usize / 2;
+        let half_usize = one_sided_usize - 1;
 
-        // The real inverse uses a complex transform of half the synthesis
-        // length.
+        // The real inverse uses a complex transform of half the time length.
         let plan = BluesteinPlan::new(half_usize, FftDirection::Inverse)?;
         let half = plan.n();
         let padded_fft_length = plan.m();
@@ -279,11 +279,12 @@ impl RealChannelizer {
         );
 
         let length = half * 2;
+        let one_sided = half + 1;
         let prepare_pipeline = shared::create_pipeline(
             device,
             &prepare_pl,
             &prepare_shader(
-                length,
+                one_sided,
                 padded_fft_length,
                 left_u32,
                 n_bins_u32,
@@ -294,7 +295,7 @@ impl RealChannelizer {
         let pack_pipeline = shared::create_pipeline(
             device,
             &pack_pl,
-            &pack_shader(length, half, padded_fft_length),
+            &pack_shader(half, padded_fft_length),
             "wgpu-sdr real channelizer pack",
         );
         let multiply_pipeline = shared::create_pipeline(
@@ -327,6 +328,7 @@ impl RealChannelizer {
             end_bin,
             length,
             half,
+            one_sided,
             output_chunk,
             padded_fft_length,
             pre_chirp,
@@ -409,13 +411,11 @@ impl RealChannelizer {
     /// Record the channelizer into `encoder`.
     ///
     /// `input` is a typed slice of complex `f32` spectra shaped
-    /// `[rows, width, 1]`, in DC-centered bin order. `width` must be at least
-    /// `start_bin + n_bins`. The spectra should be Hermitian (the output of a
-    /// real-signal STFT with a DC-centered selection); otherwise their
-    /// conjugate component is discarded. `output` is a typed slice of real
-    /// `f32` samples shaped `[output_chunks(rows), output_chunk, 1]`.
-    /// `scratch` holds two distinct raw slices, each at least
-    /// [`Self::scratch_size`] bytes.
+    /// `[rows, width, 1]`, in natural one-sided bin order (`0` is DC).
+    /// `width` must be at least `start_bin + n_bins`. Missing bins above
+    /// `width` are treated as zero. `output` is a typed slice of real `f32`
+    /// samples shaped `[output_chunks(rows), output_chunk, 1]`. `scratch` holds
+    /// two distinct raw slices, each at least [`Self::scratch_size`] bytes.
     ///
     /// The caller's buffers must not alias one another. Input needs
     /// [`STORAGE`](wgpu::BufferUsages::STORAGE); both scratch buffers need
@@ -580,8 +580,8 @@ impl RealChannelizer {
                 timestamp_writes: None,
             });
 
-            // Select bins, unshift, and zero-pad into scratch 0 as the natural
-            // spectrum Y.
+            // Select bins and zero-pad into scratch 0 as the one-sided
+            // synthesis spectrum Y.
             let prepare = self.bind_group(
                 device,
                 &self.prepare_layout,
@@ -594,13 +594,13 @@ impl RealChannelizer {
             pass.set_pipeline(&self.prepare_pipeline);
             pass.set_bind_group(0, &prepare, &[]);
             pass.dispatch_workgroups(
-                u64::from(self.length).div_ceil(u64::from(WORKGROUP_SIZE)) as u32,
+                u64::from(self.one_sided).div_ceil(u64::from(WORKGROUP_SIZE)) as u32,
                 rows_u32,
                 1,
             );
 
-            // Build the half-length complex inverse input G from the Hermitian
-            // component of Y and apply the Bluestein pre-chirp.
+            // Build the half-length complex inverse input G from the one-sided
+            // spectrum and apply the Bluestein pre-chirp.
             let pack = self.bind_group(
                 device,
                 &self.pack_layout,
@@ -831,18 +831,16 @@ fn copy_bytes(
     );
 }
 
-/// WGSL for bin selection, DC-shift removal, and zero padding into the natural
-/// spectrum `Y`.
-fn prepare_shader(k: u32, padded: u32, left: u32, n_bins: u32, start: u32) -> String {
-    let half = k / 2;
+/// WGSL for bin selection and zero padding into the one-sided natural-order
+/// synthesis spectrum `Y`.
+fn prepare_shader(one_sided: u32, padded: u32, left: u32, n_bins: u32, start: u32) -> String {
     format!(
         r#"
 @group(0) @binding(0) var<storage, read> input: array<vec2<f32>>;
 @group(0) @binding(1) var<storage, read_write> prepared: array<vec2<f32>>;
 
-const K: u32 = {k}u;
+const ONE_SIDED: u32 = {one_sided}u;
 const PADDED: u32 = {padded}u;
-const HALF: u32 = {half}u;
 const LEFT: u32 = {left}u;
 const BIN_COUNT: u32 = {n_bins}u;
 const START: u32 = {start}u;
@@ -854,22 +852,20 @@ fn main(
 ) {{
     let index = gid.x;
     let row = gid.y;
-    if (index >= K) {{ return; }}
+    if (index >= ONE_SIDED) {{ return; }}
 
-    // Undo the input's DC-centered bin shift: padded[(index + HALF) % K].
-    let padded_index = (index + HALF) % K;
+    // The input is already in natural one-sided order, so no shift is undone.
     var value = vec2<f32>(0.0, 0.0);
-    if (padded_index >= LEFT && padded_index < LEFT + BIN_COUNT) {{
+    if (index >= LEFT && index < LEFT + BIN_COUNT) {{
         let row_stride = arrayLength(&input) / groups.y;
-        let bin = START + (padded_index - LEFT);
+        let bin = START + (index - LEFT);
         value = input[row * row_stride + bin];
     }}
     prepared[row * PADDED + index] = value;
 }}
 "#,
-        k = k,
+        one_sided = one_sided,
         padded = padded,
-        half = half,
         left = left,
         n_bins = n_bins,
         start = start,
@@ -877,16 +873,15 @@ fn main(
     )
 }
 
-/// WGSL that forms the half-length complex inverse input `G` from the Hermitian
-/// component of `Y`, then applies the Bluestein pre-chirp.
-fn pack_shader(k: u32, half: u32, padded: u32) -> String {
+/// WGSL that forms the half-length complex inverse input `G` from the
+/// one-sided spectrum `Y`, then applies the Bluestein pre-chirp.
+fn pack_shader(half: u32, padded: u32) -> String {
     format!(
         r#"
 @group(0) @binding(0) var<storage, read> prepared: array<vec2<f32>>;
 @group(0) @binding(1) var<storage, read> pre_chirp: array<vec2<f32>>;
 @group(0) @binding(2) var<storage, read_write> work: array<vec2<f32>>;
 
-const K: u32 = {k}u;
 const HALF: u32 = {half}u;
 const PADDED: u32 = {padded}u;
 const PI: f32 = 3.141592653589793;
@@ -909,24 +904,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     var even: vec2<f32>;
     var odd: vec2<f32>;
     if (index == 0u) {{
-        // Y is self-conjugate at bins 0 and HALF, so only its real part
-        // contributes to a real output.
-        let y0 = vec2<f32>(prepared[row_base].x, 0.0);
-        let yh = vec2<f32>(prepared[row_base + HALF].x, 0.0);
-        even = y0 + yh;
-        odd = y0 - yh;
+        // DC and Nyquist are self-conjugate, so only their real parts
+        // contribute to a real output.
+        let y0 = prepared[row_base].x;
+        let yh = prepared[row_base + HALF].x;
+        even = vec2<f32>(y0 + yh, 0.0);
+        odd = vec2<f32>(y0 - yh, 0.0);
     }} else {{
-        let yk = prepared[row_base + index];
-        let y_conj_hi = prepared[row_base + K - index];
-        let y_hi = prepared[row_base + index + HALF];
-        let y_conj_mid = prepared[row_base + HALF - index];
-        // Hermitian component: Ysym[j] = (Y[j] + conj(Y[K - j])) / 2.
-        let sym_low = 0.5 * (yk + vec2<f32>(y_conj_hi.x, -y_conj_hi.y));
-        let sym_high = 0.5 * (y_hi + vec2<f32>(y_conj_mid.x, -y_conj_mid.y));
-        even = sym_low + sym_high;
+        // The Hermitian partner of bin index is bin HALF - index.
+        let low = prepared[row_base + index];
+        let partner = prepared[row_base + HALF - index];
+        let conjugated = vec2<f32>(partner.x, -partner.y);
+        even = low + conjugated;
         let angle = PI * f32(index) / f32(HALF);
         let twiddle = vec2<f32>(cos(angle), sin(angle));
-        odd = cmul(sym_low - sym_high, twiddle);
+        odd = cmul(low - conjugated, twiddle);
     }}
 
     // G = even + i * odd.
@@ -934,7 +926,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     work[out_base + index] = cmul(g, pre_chirp[index]);
 }}
 "#,
-        k = k,
         half = half,
         padded = padded,
         cmul = CMUL_WGSL,
@@ -1063,15 +1054,16 @@ mod tests {
 
     #[test]
     fn generated_shaders_validate() {
-        for k in [4usize, 6, 10, 34, 100, 201, 512, 1000] {
-            let plan = BluesteinPlan::new(k / 2, FftDirection::Inverse).unwrap();
+        for one_sided in [3usize, 4, 6, 18, 51, 101, 257, 501] {
+            let half = (one_sided - 1) as u32;
+            let k = half * 2;
+            let plan = BluesteinPlan::new(half as usize, FftDirection::Inverse).unwrap();
             let padded = plan.m();
-            let half = (k / 2) as u32;
             let left = half / 2;
-            validate(&prepare_shader(k as u32, padded, left, 1, 3));
-            validate(&pack_shader(k as u32, half, padded));
-            validate(&postprocess_shader(k as u32, half, padded));
-            validate(&overlap_shader(k as u32));
+            validate(&prepare_shader(one_sided as u32, padded, left, 1, 3));
+            validate(&pack_shader(half, padded));
+            validate(&postprocess_shader(k, half, padded));
+            validate(&overlap_shader(k));
             validate(&shared::bluestein_multiply_shader(padded, WORKGROUP_SIZE));
 
             for stage in plan.fft_plan().stages() {

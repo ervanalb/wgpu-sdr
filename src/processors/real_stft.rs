@@ -2,20 +2,19 @@
 //!
 //! [`RealStft`] is the real-input counterpart of [`Stft`](super::Stft): it
 //! takes a stream of real `f32` samples, applies the same 50%-overlap framing,
-//! periodic Hann window, DC-centered bin layout, and `1 / chunk_size` scaling,
-//! and emits complex `f32` spectra. Output shape and layout match
-//! `Stft::<f32>` exactly for a real stream, so the two are interchangeable and
-//! the result can feed [`Channelizer`](super::Channelizer) or
-//! [`RealChannelizer`](super::RealChannelizer).
+//! periodic Hann window, and `1 / chunk_size` scaling, and emits the
+//! **one-sided** complex spectrum of each frame. The output is not
+//! DC-centered: bin `k` in `0..=N / 2` is stored at index `k`, so DC is at
+//! index `0` and the Nyquist bin is last.
 //!
 //! # Real transform
 //!
 //! Each length-`N` real frame is transformed with a length-`N / 2` complex FFT:
 //! even and odd windowed samples are packed into one complex sample
 //! `x[2i] + i x[2i+1]`, transformed, and expanded by a post-processing pass
-//! using the standard two-real-sequences decomposition. The conjugate-symmetric
-//! second half of each spectrum is filled by symmetry, so the full `N`-bin
-//! output is produced from half-length FFT work.
+//! using the standard two-real-sequences decomposition. Only the `N / 2 + 1`
+//! non-redundant bins are written, so output is half the size of a full
+//! complex spectrum and no conjugate half is computed.
 //!
 //! `chunk_size` must be a power of two and at least 4.
 //!
@@ -215,10 +214,13 @@ impl RealStft {
     }
 
     /// Bytes produced by `input_chunks` chunks of input.
+    ///
+    /// Each frame carries the one-sided spectrum: `chunk_size / 2 + 1`
+    /// complex samples.
     pub fn output_size(&self, input_chunks: u64) -> u64 {
         input_chunks
             .saturating_mul(2)
-            .saturating_mul(u64::from(self.chunk_size))
+            .saturating_mul(u64::from(self.transform_size) + 1)
             .saturating_mul(COMPLEX_F32_BYTES)
     }
 
@@ -247,10 +249,10 @@ impl RealStft {
     ///
     /// `input` is a typed slice of real `f32` samples shaped
     /// `[chunks, chunk_size, 1]`. `output` is a typed slice of complex `f32`
-    /// samples shaped `[2 * chunks, chunk_size, 1]`, with the same DC-centered
-    /// layout and scaling as [`Stft`](super::Stft). `scratch` is a raw slice of
-    /// at least [`Self::scratch_size`] bytes. All underlying buffers must be
-    /// created with [`wgpu::BufferUsages::STORAGE`].
+    /// samples shaped `[2 * chunks, chunk_size / 2 + 1, 1]`, holding the
+    /// natural-order one-sided spectrum of each frame. `scratch` is a raw
+    /// slice of at least [`Self::scratch_size`] bytes. All underlying buffers
+    /// must be created with [`wgpu::BufferUsages::STORAGE`].
     ///
     /// Only the region described by each typed slice's shape is used; the
     /// backing slices may be larger. The slices must not alias. Slice byte
@@ -295,11 +297,12 @@ impl RealStft {
             });
         }
 
+        let one_sided = u64::from(self.transform_size) + 1;
         let output_shape = output.shape();
-        if output_shape != [frames, chunk_samples, 1] {
+        if output_shape != [frames, one_sided, 1] {
             return Err(Error::InvalidShape {
                 name: "output",
-                expected: "[2 * chunks, chunk_size, 1]",
+                expected: "[2 * chunks, chunk_size / 2 + 1, 1]",
                 actual: output_shape,
             });
         }
@@ -310,7 +313,7 @@ impl RealStft {
                 what: "input byte length",
             })?;
         let required_output = frames
-            .checked_mul(chunk_samples)
+            .checked_mul(one_sided)
             .and_then(|count| count.checked_mul(COMPLEX_F32_BYTES))
             .ok_or(Error::AddressOverflow {
                 what: "output byte length",
@@ -380,8 +383,8 @@ impl RealStft {
                 pass.dispatch_workgroups(stage.workgroups, frames as u32, 1);
             }
 
-            // Expand each packed half-spectrum into the full N-bin, shifted,
-            // scaled spectrum.
+            // Expand each packed half-spectrum into the natural-order,
+            // one-sided, scaled spectrum.
             pass.set_pipeline(&self.postprocess_pipeline);
             pass.set_bind_group(0, &postprocess, &[]);
             pass.dispatch_workgroups(
@@ -487,16 +490,18 @@ impl RealStft {
     }
 }
 
-/// WGSL that expands one packed half-spectrum into the full, DC-shifted,
-/// `1 / N`-scaled spectrum.
+/// WGSL that expands one packed half-spectrum into the natural-order one-sided
+/// spectrum.
 fn postprocess_shader(chunk_size: u32) -> String {
     let half = chunk_size / 2;
+    let one_sided = half + 1;
     format!(
         r#"
 @group(0) @binding(0) var<storage, read> spectrum: array<vec2<f32>>;
 @group(0) @binding(1) var<storage, read_write> output: array<f32>;
 
 const HALF: u32 = {half}u;
+const ONE_SIDED: u32 = {one_sided}u;
 const FULL: u32 = {chunk_size}u;
 const PI: f32 = 3.141592653589793;
 
@@ -521,26 +526,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let twiddle = vec2<f32>(cos(angle), sin(angle));
     let value = even + cmul(twiddle, odd);
 
-    let out_base = frame * FULL * 2u;
-    let shifted = (index + HALF) % FULL;
-    output[out_base + shifted * 2u] = value.x / f32(FULL);
-    output[out_base + shifted * 2u + 1u] = value.y / f32(FULL);
+    let out_base = frame * ONE_SIDED * 2u;
+    output[out_base + index * 2u] = value.x / f32(FULL);
+    output[out_base + index * 2u + 1u] = value.y / f32(FULL);
 
     if (index == 0u) {{
-        // Natural bin HALF (Nyquist) maps to shifted bin 0.
+        // The Nyquist bin is the last one-sided entry.
         let nyquist = even - odd;
-        output[out_base] = nyquist.x / f32(FULL);
-        output[out_base + 1u] = nyquist.y / f32(FULL);
-    }} else {{
-        // Natural bin FULL - index is the conjugate of bin index; it maps to
-        // shifted bin HALF - index.
-        let conj_shift = HALF - index;
-        output[out_base + conj_shift * 2u] = value.x / f32(FULL);
-        output[out_base + conj_shift * 2u + 1u] = -value.y / f32(FULL);
+        output[out_base + HALF * 2u] = nyquist.x / f32(FULL);
+        output[out_base + HALF * 2u + 1u] = nyquist.y / f32(FULL);
     }}
 }}
 "#,
         half = half,
+        one_sided = one_sided,
         chunk_size = chunk_size,
         cmul = crate::kernels::CMUL_WGSL,
         workgroup_size = WORKGROUP_SIZE,

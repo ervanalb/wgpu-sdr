@@ -37,8 +37,11 @@ fn run_real_stft(
         device,
         TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1])
             .expect("input shape"),
-        TypedBufferSlice::new(output.slice(..), [2 * chunks as u64, chunk as u64, 1])
-            .expect("output shape"),
+        TypedBufferSlice::new(
+            output.slice(..),
+            [2 * chunks as u64, (chunk / 2 + 1) as u64, 1],
+        )
+        .expect("output shape"),
         scratch.slice(..),
         &mut encoder,
     )
@@ -47,26 +50,43 @@ fn run_real_stft(
     bytemuck::cast_slice(&read(device, queue, &output)).to_vec()
 }
 
+/// Compare the natural-order one-sided output with the DC-centered full
+/// reference produced by [`reference_stft`].
 fn assert_matches_stft(actual: &[f32], reference: &[(f64, f64)], chunk: usize, chunks: usize) {
-    assert_eq!(actual.len(), reference.len() * 2);
+    let half = chunk / 2;
+    let bins = half + 1;
+    let frames = chunks * 2;
+    assert_eq!(actual.len(), frames * bins * 2);
+    assert_eq!(reference.len(), frames * chunk);
+
     let mut worst = 0.0f64;
-    let mut worst_at = 0;
-    for (i, &(re, im)) in reference.iter().enumerate() {
-        let dr = (actual[2 * i] as f64 - re).abs();
-        let di = (actual[2 * i + 1] as f64 - im).abs();
-        let error = dr.max(di);
-        if error > worst {
-            worst = error;
-            worst_at = i;
+    let mut worst_at = (0, 0);
+    for frame in 0..frames {
+        for k in 0..bins {
+            // The reference is DC-centered: natural bin k lives at (k + half)
+            // modulo chunk.
+            let natural = (k + half) % chunk;
+            let expected = reference[frame * chunk + natural];
+            let index = (frame * bins + k) * 2;
+            let error = (actual[index] as f64 - expected.0)
+                .abs()
+                .max((actual[index + 1] as f64 - expected.1).abs());
+            if error > worst {
+                worst = error;
+                worst_at = (frame, k);
+            }
         }
     }
     assert!(
         worst < 1e-4,
-        "chunk {chunk}, {chunks} chunks: max error {worst:e} at sample {worst_at} \
-         (frame {}, bin {})",
-        worst_at / chunk,
-        worst_at % chunk
+        "chunk {chunk}, {chunks} chunks: max error {worst:e} at frame {}, bin {}",
+        worst_at.0,
+        worst_at.1
     );
+}
+
+fn real_stream(samples: &[f32]) -> Vec<(f64, f64)> {
+    samples.iter().map(|&x| (x as f64, 0.0)).collect()
 }
 
 #[test]
@@ -77,9 +97,8 @@ fn real_stft_matches_complex_reference() {
     for chunk in [4usize, 8, 16, 32, 64, 128, 256, 512, 1024] {
         for chunks in [1usize, 3] {
             let samples = f32_samples(chunks * chunk);
-            let stream: Vec<(f64, f64)> = samples.iter().map(|&x| (x as f64, 0.0)).collect();
             let actual = run_real_stft(&device, &queue, chunk, chunks, &samples);
-            let reference = reference_stft(&stream, chunk);
+            let reference = reference_stft(&real_stream(&samples), chunk);
             assert_matches_stft(&actual, &reference, chunk, chunks);
         }
     }
@@ -94,11 +113,12 @@ fn real_stft_preserves_overlap_state_across_calls() {
     let chunks = 5usize;
     let split = 4usize;
     let samples = f32_samples(chunks * chunk);
-    let stream: Vec<(f64, f64)> = samples.iter().map(|&x| (x as f64, 0.0)).collect();
+    let stream = real_stream(&samples);
 
     let mut stft = RealStft::new(&device, chunk).unwrap();
     let input = storage_buffer(&device, (chunks * chunk * 4) as u64, "input");
     queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
+    let bins = (chunk / 2 + 1) as u64;
     let output1 = storage_buffer(&device, stft.output_size(split as u64), "output1");
     let output2 = storage_buffer(
         &device,
@@ -117,7 +137,7 @@ fn real_stft_preserves_overlap_state_across_calls() {
             [split as u64, chunk as u64, 1],
         )
         .unwrap(),
-        TypedBufferSlice::new(output1.slice(..), [2 * split as u64, chunk as u64, 1]).unwrap(),
+        TypedBufferSlice::new(output1.slice(..), [2 * split as u64, bins, 1]).unwrap(),
         scratch.slice(..),
         &mut encoder,
     )
@@ -135,7 +155,7 @@ fn real_stft_preserves_overlap_state_across_calls() {
             [remaining, chunk as u64, 1],
         )
         .unwrap(),
-        TypedBufferSlice::new(output2.slice(..), [2 * remaining, chunk as u64, 1]).unwrap(),
+        TypedBufferSlice::new(output2.slice(..), [2 * remaining, bins, 1]).unwrap(),
         scratch.slice(..),
         &mut encoder,
     )
@@ -158,7 +178,8 @@ fn real_stft_reset_state_starts_a_new_stream() {
     let chunk = 16usize;
     let chunks = 3usize;
     let samples = f32_samples(chunks * chunk);
-    let stream: Vec<(f64, f64)> = samples.iter().map(|&x| (x as f64, 0.0)).collect();
+    let stream = real_stream(&samples);
+    let bins = (chunk / 2 + 1) as u64;
 
     let mut stft = RealStft::new(&device, chunk).unwrap();
     let input = storage_buffer(&device, (chunks * chunk * 4) as u64, "input");
@@ -176,7 +197,7 @@ fn real_stft_reset_state_starts_a_new_stream() {
         stft.encode(
             &device,
             TypedBufferSlice::new(input.slice(..), [chunks as u64, chunk as u64, 1]).unwrap(),
-            TypedBufferSlice::new(output.slice(..), [2 * chunks as u64, chunk as u64, 1]).unwrap(),
+            TypedBufferSlice::new(output.slice(..), [2 * chunks as u64, bins, 1]).unwrap(),
             scratch.slice(..),
             &mut encoder,
         )
@@ -235,8 +256,11 @@ fn run_real_channelizer(
     bytemuck::cast_slice::<u8, f32>(&raw[..output_size as usize]).to_vec()
 }
 
-/// Host reference for the real channelizer: the real part of the complex
-/// channelizer's stream, with real carry and overlap state.
+/// Host reference for the one-sided real channelizer.
+///
+/// `spectra` holds `rows * width` complex one-sided bins. `carry` and `overlap`
+/// are the real persistent state from earlier calls (`overlap` has `K`
+/// entries). Returns the output rows, the new remainder, and the new overlap.
 #[allow(clippy::too_many_arguments)]
 fn reference_real_channelizer(
     spectra: &[Complex<f64>],
@@ -249,28 +273,62 @@ fn reference_real_channelizer(
     carry: &[f64],
     overlap: &[f64],
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let carry_complex: Vec<Complex<f64>> = carry.iter().map(|&r| Complex::new(r, 0.0)).collect();
-    let overlap_complex: Vec<Complex<f64>> =
-        overlap.iter().map(|&r| Complex::new(r, 0.0)).collect();
-    let (out, new_carry, new_overlap) = reference_channelizer(
-        spectra,
-        input_width,
-        start_bin,
-        n_bins,
-        left_pad,
-        right_pad,
-        output_chunk,
-        &carry_complex,
-        &overlap_complex,
-    );
-    (
-        out.iter().map(|c| c.re).collect(),
-        new_carry.iter().map(|c| c.re).collect(),
-        new_overlap.iter().map(|c| c.re).collect(),
-    )
+    use rustfft::FftPlanner;
+
+    let one_sided = left_pad + n_bins + right_pad;
+    let half = one_sided - 1;
+    let k = 2 * half;
+    assert_eq!(overlap.len(), k);
+    let rows = spectra.len() / input_width;
+    assert!(rows.is_multiple_of(2), "rows must be even");
+
+    let mut planner = FftPlanner::<f64>::new();
+    let inverse = planner.plan_fft_inverse(k);
+    let transform = |row: usize| {
+        let mut full = vec![Complex::new(0.0, 0.0); k];
+        for j in 0..n_bins {
+            full[left_pad + j] = spectra[row * input_width + start_bin + j];
+        }
+        // Hermitian extension: DC and Nyquist are real, the upper half mirrors
+        // the lower half.
+        full[0] = Complex::new(full[0].re, 0.0);
+        full[half] = Complex::new(full[half].re, 0.0);
+        for j in 1..half {
+            full[k - j] = full[j].conj();
+        }
+        inverse.process(&mut full);
+        full.iter().map(|c| c.re).collect::<Vec<f64>>()
+    };
+
+    let mut pending = overlap[..half].to_vec();
+    let mut earlier = overlap[half..].to_vec();
+    let mut stream: Vec<f64> = carry.to_vec();
+
+    for pair in 0..rows / 2 {
+        let first = transform(2 * pair);
+        let second = transform(2 * pair + 1);
+
+        stream.extend_from_slice(&pending);
+        for index in 0..half {
+            stream.push(earlier[index] + first[index]);
+        }
+        for index in 0..half {
+            pending[index] = first[half + index] + second[index];
+            earlier[index] = second[half + index];
+        }
+    }
+
+    let mut new_overlap = pending;
+    new_overlap.extend_from_slice(&earlier);
+
+    let chunks = stream.len() / output_chunk;
+    let split = chunks * output_chunk;
+    let output = stream[..split].to_vec();
+    let new_carry = stream[split..].to_vec();
+    (output, new_carry, new_overlap)
 }
 
-fn assert_f64_close(actual: &[f32], expected: &[f64], label: &str) {
+fn assert_close(actual: &[f32], expected: &[f64], label: &str) {
     assert_eq!(actual.len(), expected.len(), "{label}: length");
     let mut worst = 0.0f64;
     let mut worst_at = 0;
@@ -287,7 +345,7 @@ fn assert_f64_close(actual: &[f32], expected: &[f64], label: &str) {
     );
 }
 
-fn real_zeros(count: usize) -> Vec<f64> {
+fn zeros(count: usize) -> Vec<f64> {
     vec![0.0; count]
 }
 
@@ -296,16 +354,16 @@ fn real_channelizer_matches_host_reference() {
     let Some((device, queue)) = setup() else {
         return;
     };
-    // Random complex spectra, which exercises the real projection of a
-    // non-Hermitian input.
+    // (width, start, n_bins, left, right, output_chunk, rows); rows even.
     let configs = [
-        (64usize, 10usize, 20usize, 7usize, 7usize, 16usize, 6usize),
-        (128, 64, 40, 0, 0, 8, 8),
-        (32, 0, 32, 0, 0, 32, 6),
+        (64usize, 0usize, 20usize, 7usize, 7usize, 16usize, 6usize),
+        (128, 10, 40, 0, 0, 8, 8),
+        (32, 0, 17, 0, 0, 32, 6),
         (50, 3, 17, 5, 4, 11, 10),
         (96, 40, 9, 11, 12, 5, 8),
         (40, 18, 9, 3, 2, 7, 4),
-        // Smallest supported transform: K = 4, half = 2.
+        // Smallest supported synthesis lattice: S = 3 (K = 4).
+        (16, 6, 2, 1, 0, 4, 4),
         (16, 6, 2, 1, 1, 4, 4),
     ];
 
@@ -315,7 +373,8 @@ fn real_channelizer_matches_host_reference() {
             RealChannelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
         let actual = run_real_channelizer(&device, &queue, &mut processor, &samples, width, rows);
 
-        let k = left + n_bins + right;
+        let one_sided = left + n_bins + right;
+        let k = 2 * (one_sided - 1);
         let (expected, _, _) = reference_real_channelizer(
             &complex_f64(&samples),
             width,
@@ -325,9 +384,9 @@ fn real_channelizer_matches_host_reference() {
             right,
             output_chunk,
             &[],
-            &real_zeros(k),
+            &zeros(k),
         );
-        assert_f64_close(
+        assert_close(
             &actual,
             &expected,
             &format!("w={width} start={start} n={n_bins} l={left} r={right} m={output_chunk}"),
@@ -341,10 +400,11 @@ fn real_channelizer_preserves_state_across_calls() {
         return;
     };
     let (width, start, n_bins, left, right, output_chunk) =
-        (64usize, 10usize, 20usize, 7usize, 7usize, 16usize);
+        (64usize, 0usize, 20usize, 7usize, 7usize, 16usize);
     let rows = 10usize;
     let parts = [4usize, 2, 4];
-    let k = left + n_bins + right;
+    let one_sided = left + n_bins + right;
+    let k = 2 * (one_sided - 1);
 
     let samples = f32_samples(rows * width * 2);
     let spectra = complex_f64(&samples);
@@ -352,7 +412,7 @@ fn real_channelizer_preserves_state_across_calls() {
         RealChannelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
 
     let mut carry: Vec<f64> = Vec::new();
-    let mut overlap = real_zeros(k);
+    let mut overlap = zeros(k);
     let mut offset = 0usize;
     let mut combined = Vec::new();
 
@@ -371,7 +431,7 @@ fn real_channelizer_preserves_state_across_calls() {
             &carry,
             &overlap,
         );
-        assert_f64_close(&actual, &expected, &format!("part {part_index}"));
+        assert_close(&actual, &expected, &format!("part {part_index}"));
         combined.extend_from_slice(&actual);
         carry = new_carry;
         overlap = new_overlap;
@@ -387,9 +447,9 @@ fn real_channelizer_preserves_state_across_calls() {
         right,
         output_chunk,
         &[],
-        &real_zeros(k),
+        &zeros(k),
     );
-    assert_f64_close(&combined, &whole, "combined calls");
+    assert_close(&combined, &whole, "combined calls");
 }
 
 #[test]
@@ -398,10 +458,11 @@ fn real_channelizer_accumulates_a_remainder_across_short_calls() {
         return;
     };
     let (width, start, n_bins, left, right, output_chunk) =
-        (32usize, 0usize, 32usize, 0usize, 0usize, 100usize);
+        (32usize, 0usize, 17usize, 0usize, 0usize, 100usize);
     let rows_per_call = 2usize;
     let calls = 4usize;
-    let k = n_bins;
+    let one_sided = left + n_bins + right;
+    let k = 2 * (one_sided - 1);
 
     let samples = f32_samples(calls * rows_per_call * width * 2);
     let spectra = complex_f64(&samples);
@@ -409,7 +470,7 @@ fn real_channelizer_accumulates_a_remainder_across_short_calls() {
         RealChannelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
 
     let mut carry: Vec<f64> = Vec::new();
-    let mut overlap = real_zeros(k);
+    let mut overlap = zeros(k);
     let mut combined = Vec::new();
 
     for call in 0..calls {
@@ -434,7 +495,7 @@ fn real_channelizer_accumulates_a_remainder_across_short_calls() {
             &carry,
             &overlap,
         );
-        assert_f64_close(&actual, &expected, &format!("short call {call}"));
+        assert_close(&actual, &expected, &format!("short call {call}"));
         combined.extend_from_slice(&actual);
         carry = new_carry;
         overlap = new_overlap;
@@ -450,9 +511,9 @@ fn real_channelizer_accumulates_a_remainder_across_short_calls() {
         right,
         output_chunk,
         &[],
-        &real_zeros(k),
+        &zeros(k),
     );
-    assert_f64_close(&combined, &whole, "combined short calls");
+    assert_close(&combined, &whole, "combined short calls");
 }
 
 #[test]
@@ -464,11 +525,12 @@ fn real_stft_and_channelizer_reconstruct_real_samples() {
     let chunks = 8usize;
     let samples = f32_samples(chunks * chunk);
 
-    // real -> complex spectra -> real, full band.
+    // real -> one-sided spectra -> real, full band.
     let spectra = run_real_stft(&device, &queue, chunk, chunks, &samples);
-    let mut processor = RealChannelizer::new(&device, 0, chunk, 0, 0, chunk).unwrap();
+    let bins = chunk / 2 + 1;
+    let mut processor = RealChannelizer::new(&device, 0, bins, 0, 0, chunk).unwrap();
     let rows = 2 * chunks;
-    let output = run_real_channelizer(&device, &queue, &mut processor, &spectra, chunk, rows);
+    let output = run_real_channelizer(&device, &queue, &mut processor, &spectra, bins, rows);
 
     // One chunk of delay: the first output chunk is the implicit silence
     // prefix, each later chunk is the previous input chunk, and the last input
@@ -498,14 +560,16 @@ fn real_channelizer_validates_configuration_and_slices() {
         return;
     };
 
-    // Odd transform length and too-short transforms are rejected.
-    for (left, n_bins, right) in [(1usize, 2usize, 0usize), (0, 2, 0), (0, 1, 1)] {
+    // A one-sided synthesis lattice shorter than 3 bins is rejected.
+    for (left, n_bins, right) in [(0usize, 2usize, 0usize), (0, 1, 1), (1, 0, 0)] {
         let err = RealChannelizer::new(&device, 0, n_bins, left, right, 8).unwrap_err();
         assert!(
             matches!(err, Error::InvalidParameter { .. }),
             "l={left} n={n_bins} r={right}: unexpected error {err}"
         );
     }
+    // Odd lengths are fine now that the layout is one-sided.
+    assert!(RealChannelizer::new(&device, 0, 2, 0, 1, 8).is_ok());
 
     let width = 16usize;
     let rows = 4usize;

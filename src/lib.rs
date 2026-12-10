@@ -55,9 +55,10 @@
 //! result into fixed-size output chunks.
 //!
 //! [`RealStft`] and [`RealChannelizer`] are the real-signal counterparts: the
-//! former turns real samples into complex spectra and the latter turns complex
-//! spectra back into real samples, both with half-length complex transforms
-//! while keeping the complex processors' framing, bin layout, and parameters.
+//! former turns real samples into natural-order, one-sided complex spectra and
+//! the latter turns one-sided spectra back into real samples, both with
+//! half-length complex transforms while keeping the complex processors'
+//! framing and overlap behavior.
 //!
 //! Two simple, FFT-free processors round out the set: [`RowPowerSum`] reduces
 //! each row of a complex block to its total power, and [`FmDemodulator`] turns

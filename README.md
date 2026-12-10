@@ -179,34 +179,37 @@ Buffer contract for `n` input rows (`n` even; all slices must not alias):
 ### Real STFT — `RealStft`
 
 Real-input counterpart of `Stft<f32>`. It takes real `f32` samples and produces
-complex `f32` spectra with the same 50%-overlap framing, periodic Hann window,
-DC-centered bin layout, and `1 / chunk_size` scaling, so it is interchangeable
-with `Stft::<f32>` on real data.
+the **one-sided, natural-order** complex spectrum of each frame: bin `k` in
+`0..=N/2` is stored at index `k`, so DC is at index `0`, the Nyquist bin is
+last, and there is no fftshift. Framing, the periodic Hann window, overlap
+state, and `1 / chunk_size` scaling match the complex STFT.
 
 Each length-`N` frame is transformed with a length-`N / 2` complex FFT: even
 and odd windowed samples are packed into one complex sample, transformed, and
-expanded by a post-processing pass. The conjugate-symmetric second half of the
-spectrum is filled by symmetry, so full `N`-bin output comes from half-length
-FFT work. `chunk_size` must be a power of two and at least 4.
+expanded by a post-processing pass. Only the `N / 2 + 1` non-redundant bins are
+written, so output is half the size of a full spectrum. `chunk_size` must be a
+power of two and at least 4.
 
 | buffer  | shape | bytes |
 |---------|-------|-------|
 | input   | `[n, chunk_size, 1]` real `f32` | `n * chunk_size * 4` |
-| output  | `[2 * n, chunk_size, 1]` complex `f32` | `2 * n * chunk_size * 8` |
+| output  | `[2 * n, chunk_size / 2 + 1, 1]` complex `f32` | `2 * n * (chunk_size / 2 + 1) * 8` |
 | scratch | raw | `RealStft::scratch_size(n)` (one packed half-spectrum per frame) |
 
 ### Real channelizer — `RealChannelizer`
 
-Complex-to-real counterpart of `Channelizer`. Construction parameters, bin
-selection, DC-shift removal, padding, overlap-add, and output repacking are
-identical; only the inverse transform changes. The length-`K` spectrum is
-turned into `K` real samples with a length-`K / 2` complex inverse FFT.
+Complex-to-real counterpart of `Channelizer`. It consumes one-sided,
+natural-order spectra (such as `RealStft` output), selects a bin range, and
+overlap-adds rows into real `f32` time samples. Bins are addressed naturally
+(`0` is DC) and there is no fftshift to undo.
 
-The output is the real part of the unnormalized inverse DFT of the natural
-spectrum, which for a Hermitian input (a real-signal STFT with a DC-centered
-selection) is the exact real inverse. Non-Hermitian input has its conjugate
-component discarded. `K = L + N + R` must be even and at least 4, and the
-number of input rows per call must be even.
+The construction parameters describe the one-sided synthesis lattice:
+`S = left_pad + n_bins + right_pad` is the number of non-redundant bins, and
+each pair of input rows produces `K = 2 * (S - 1)` real samples. `S` must be at
+least 3 (so `K >= 4`). The selected bins are placed at `left_pad` in the
+one-sided spectrum, zero-padded, extended to the full Hermitian spectrum, and
+inverse transformed with a length-`S - 1` complex inverse FFT. The number of
+input rows per call must be even.
 
 | buffer  | shape | usage |
 |---------|-------|-------|
