@@ -102,7 +102,7 @@ fn channelizer_matches_the_host_reference() {
     for (width, start, n_bins, left, right, output_chunk, rows) in configs {
         let samples = f32_samples(rows * width * 2);
         let mut processor =
-            Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+            Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
         let actual = run_channelizer(&device, &queue, &mut processor, &samples, width, rows);
 
         let k = left + n_bins + right;
@@ -139,7 +139,7 @@ fn channelizer_preserves_carry_and_overlap_across_calls() {
     let samples = f32_samples(rows * width * 2);
     let spectra = complex_f64(&samples);
     let mut processor =
-        Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+        Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
 
     let mut reference_carry: Vec<Complex<f64>> = Vec::new();
     let mut reference_overlap = zeros(k);
@@ -200,7 +200,7 @@ fn channelizer_accumulates_a_remainder_across_short_calls() {
     let samples = f32_samples(calls * rows_per_call * width * 2);
     let spectra = complex_f64(&samples);
     let mut processor =
-        Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+        Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
 
     let mut carry: Vec<Complex<f64>> = Vec::new();
     let mut overlap = zeros(k);
@@ -260,7 +260,7 @@ fn channelizer_reconstructs_a_full_band_stft() {
     let samples = f32_samples(chunks * chunk * 2);
 
     let spectra = stft_f32_output(&device, &queue, chunk, chunks, &samples);
-    let mut processor = Channelizer::new(&device, 0, chunk, 0, 0, chunk).unwrap();
+    let mut processor = Channelizer::new(&device, 0, chunk, 0, 0, chunk, 0.0).unwrap();
     let rows = 2 * chunks;
     let output = run_channelizer(&device, &queue, &mut processor, &spectra, chunk, rows);
 
@@ -296,12 +296,12 @@ fn channelizer_validates_configuration_and_slices() {
     };
 
     // Odd transform length is rejected at construction.
-    let err = Channelizer::new(&device, 0, 2, 1, 0, 8).unwrap_err();
+    let err = Channelizer::new(&device, 0, 2, 1, 0, 8, 0.0).unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter { .. }),
         "unexpected error: {err}"
     );
-    let err = Channelizer::new(&device, 0, 4, 2, 2, 0).unwrap_err();
+    let err = Channelizer::new(&device, 0, 4, 2, 2, 0, 0.0).unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter { .. }),
         "unexpected error: {err}"
@@ -311,7 +311,7 @@ fn channelizer_validates_configuration_and_slices() {
     let rows = 4usize;
     let (start, n_bins, left, right, output_chunk) = (10usize, 4usize, 2usize, 2usize, 8usize);
     let mut processor =
-        Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+        Channelizer::new(&device, start, n_bins, left, right, output_chunk, 0.0).unwrap();
     let chunks = processor.output_chunks(rows as u64);
     let output_size = processor.output_size(rows as u64);
     let scratch_size = processor.scratch_size(rows as u64);
@@ -445,4 +445,140 @@ fn channelizer_validates_configuration_and_slices() {
         matches!(err, Error::MissingBufferUsage { name: "output", .. }),
         "unexpected error: {err}"
     );
+}
+
+/// Compare a shifted output with `reference * exp(j * omega * n)`, where `n`
+/// is the sample's index in the continuous output stream.
+fn assert_shifted(actual: &[f32], reference: &[Complex<f64>], omega: f64, label: &str) {
+    assert_eq!(actual.len(), reference.len() * 2, "{label}: length");
+    let mut worst = 0.0f64;
+    let mut worst_at = 0;
+    for (index, value) in reference.iter().enumerate() {
+        let angle = omega * index as f64;
+        let rotated = value * Complex::new(angle.cos(), angle.sin());
+        let error = (actual[2 * index] as f64 - rotated.re)
+            .abs()
+            .max((actual[2 * index + 1] as f64 - rotated.im).abs());
+        if error > worst {
+            worst = error;
+            worst_at = index;
+        }
+    }
+    assert!(
+        worst < 5e-3,
+        "{label}: max error {worst:e} at complex sample {worst_at}"
+    );
+}
+
+#[test]
+fn channelizer_applies_an_output_frequency_shift() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    // (width, start, n_bins, left, right, output_chunk, rows, omega)
+    let configs = [
+        (
+            64usize, 10usize, 20usize, 7usize, 7usize, 16usize, 6usize, 0.1f64,
+        ),
+        (128, 64, 40, 0, 0, 8, 8, -0.37),
+        (50, 3, 17, 5, 4, 11, 10, 2.9),
+        (96, 40, 9, 11, 12, 5, 8, 0.0125),
+    ];
+
+    for (width, start, n_bins, left, right, output_chunk, rows, omega) in configs {
+        let samples = f32_samples(rows * width * 2);
+        let mut processor = Channelizer::new(
+            &device,
+            start,
+            n_bins,
+            left,
+            right,
+            output_chunk,
+            omega as f32,
+        )
+        .unwrap();
+        let actual = run_channelizer(&device, &queue, &mut processor, &samples, width, rows);
+
+        let k = left + n_bins + right;
+        let (expected, _, _) = reference_channelizer(
+            &complex_f64(&samples),
+            width,
+            start,
+            n_bins,
+            left,
+            right,
+            output_chunk,
+            &[],
+            &zeros(k),
+        );
+        assert_shifted(
+            &actual,
+            &expected,
+            omega,
+            &format!("w={width} n={n_bins} l={left} r={right} omega={omega}"),
+        );
+    }
+}
+
+#[test]
+fn channelizer_shift_phase_continues_across_calls() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let (width, start, n_bins, left, right, output_chunk) =
+        (64usize, 10usize, 20usize, 7usize, 7usize, 16usize);
+    let rows = 10usize;
+    let parts = [4usize, 2, 4];
+    let omega = 0.137f64;
+    let k = left + n_bins + right;
+
+    let samples = f32_samples(rows * width * 2);
+    let spectra = complex_f64(&samples);
+    let mut processor = Channelizer::new(
+        &device,
+        start,
+        n_bins,
+        left,
+        right,
+        output_chunk,
+        omega as f32,
+    )
+    .unwrap();
+
+    let mut combined = Vec::new();
+    let mut offset = 0usize;
+    for &part in &parts {
+        let call_samples = &samples[offset * width * 2..(offset + part) * width * 2];
+        let actual = run_channelizer(&device, &queue, &mut processor, call_samples, width, part);
+        combined.extend_from_slice(&actual);
+        offset += part;
+    }
+
+    // The concatenated calls are the continuous, shifted output stream.
+    let (whole, _, _) = reference_channelizer(
+        &spectra,
+        width,
+        start,
+        n_bins,
+        left,
+        right,
+        output_chunk,
+        &[],
+        &zeros(k),
+    );
+    assert_shifted(&combined, &whole, omega, "combined shifted calls");
+}
+
+#[test]
+fn channelizer_rejects_non_finite_omega() {
+    let Some((device, _queue)) = setup() else {
+        return;
+    };
+    for omega in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let err = Channelizer::new(&device, 0, 2, 0, 0, 8, omega).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidParameter { name: "omega", .. }),
+            "omega {omega}: unexpected error {err}"
+        );
+    }
 }

@@ -50,6 +50,20 @@
 //! the new band contiguously, so their relative frequencies are preserved at
 //! the new rate.
 //!
+//! # Frequency shift
+//!
+//! An optional output frequency shift multiplies the emitted stream by
+//! `exp(j * omega * n)`, where `omega` is a construction-time parameter in
+//! radians per output sample and `n` counts output samples across calls. The
+//! multiply is fused into the overlap-add kernel. The phase state is the exact
+//! number of output samples produced so far, kept in a `u32` counter and
+//! advanced once per call, so no `f32` phasor is accumulated sample by sample.
+//! Each sample's phase is evaluated from a fixed-point cycle increment using a
+//! 32-bit wrapping multiply, which is accurate to roughly `1e-6` radians and
+//! drifts only by the fixed-point frequency quantization. Passing `omega = 0`
+//! compiles the shift out entirely. The counter wraps after `2^32` output
+//! samples (about 71 minutes at 1 MHz).
+//!
 //! # Streaming state
 //!
 //! An instance tracks one stream and requires an even number of input rows per
@@ -129,6 +143,8 @@ pub struct Channelizer {
     overlap: [wgpu::Buffer; 2],
     /// Index of the active buffer in the overlap-state ping-pong pair.
     overlap_active: usize,
+    /// Optional output frequency shift; absent when `omega == 0`.
+    shift: Option<ShiftState>,
     /// Output remainder of fewer than `M` samples.
     remainder: wgpu::Buffer,
     /// Number of valid samples in `remainder`.
@@ -142,6 +158,42 @@ pub struct Channelizer {
     max_binding_size: u64,
 }
 
+/// GPU state for the optional output frequency shift.
+#[derive(Debug)]
+struct ShiftState {
+    layout: wgpu::BindGroupLayout,
+    /// Overlap-add kernel with the phasor multiply fused in.
+    pipeline: wgpu::ComputePipeline,
+    /// Ping-pong `u32` buffers holding the number of output samples produced
+    /// so far. The active buffer is read; the other is advanced by one call.
+    counter: [wgpu::Buffer; 2],
+    active: usize,
+}
+
+/// Fixed-point phase increment for the output frequency shift.
+///
+/// The phase after `n` samples is `2*pi * fract(cycles_per_sample * n)`. The
+/// increment is split into an integer part `step / 2^32` and a small `residual`
+/// so the GPU can evaluate the phase with a 32-bit wrapping multiply instead of
+/// accumulating an `f32` phasor sample by sample.
+#[derive(Debug, Clone, Copy)]
+struct ShiftPhase {
+    step: u32,
+    residual: f32,
+}
+
+/// Split `omega` (radians per sample) into a fixed-point phase increment.
+fn shift_phase(omega: f32) -> ShiftPhase {
+    const SCALE: f64 = 4_294_967_296.0; // 2^32
+    let cycles = f64::from(omega) / std::f64::consts::TAU;
+    let fractional = cycles - cycles.floor();
+    let scaled = fractional * SCALE;
+    let floor = scaled.floor();
+    let step = (floor as u64 & 0xffff_ffff) as u32;
+    let residual = ((scaled - floor) / SCALE) as f32;
+    ShiftPhase { step, residual }
+}
+
 impl Channelizer {
     /// Build a channelizer.
     ///
@@ -149,6 +201,11 @@ impl Channelizer {
     /// input bins in DC-centered order. `left_pad + n_bins + right_pad` is the
     /// synthesis transform length and must be even and at least 2.
     /// `output_chunk` must be non-zero.
+    ///
+    /// `omega` is an optional output frequency shift in radians per output
+    /// sample: when non-zero, the output stream is multiplied by
+    /// `exp(j * omega * n)`, where `n` counts output samples across calls.
+    /// Passing `0.0` compiles the shift out entirely.
     pub fn new(
         device: &wgpu::Device,
         start_bin: usize,
@@ -156,7 +213,14 @@ impl Channelizer {
         left_pad: usize,
         right_pad: usize,
         output_chunk: usize,
+        omega: f32,
     ) -> Result<Self> {
+        if !omega.is_finite() {
+            return Err(Error::InvalidParameter {
+                name: "omega",
+                reason: "must be finite",
+            });
+        }
         let start_bin_u32 = u32::try_from(start_bin).map_err(|_| Error::InvalidParameter {
             name: "start_bin",
             reason: "must fit in 32 bits",
@@ -345,6 +409,43 @@ impl Channelizer {
             &overlap_shader(length),
             "wgpu-sdr channelizer overlap",
         );
+        // The frequency shift is fused into a second overlap-add variant and
+        // compiled only when it is requested.
+        let shift = if omega == 0.0 {
+            None
+        } else {
+            let phase = shift_phase(omega);
+            let counter = std::array::from_fn(|index| {
+                shared::storage_buffer(
+                    device,
+                    &format!("wgpu-sdr channelizer shift counter {index}"),
+                    &0u32.to_le_bytes(),
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                )
+            });
+            let layout = shared::create_bind_group_layout(
+                device,
+                "wgpu-sdr channelizer shifted overlap bind group layout",
+                &[read, write, read, write, read, write],
+            );
+            let pipeline_layout = shared::create_pipeline_layout(
+                device,
+                "wgpu-sdr channelizer shifted overlap pipeline layout",
+                &layout,
+            );
+            let pipeline = shared::create_pipeline(
+                device,
+                &pipeline_layout,
+                &overlap_shader_shifted(length, phase.step, phase.residual),
+                "wgpu-sdr channelizer shifted overlap",
+            );
+            Some(ShiftState {
+                layout,
+                pipeline,
+                counter,
+                active: 0,
+            })
+        };
         let fft_stages = shared::build_plain_stage_pipelines(
             device,
             &fft_pl,
@@ -374,6 +475,7 @@ impl Channelizer {
             fft_stages,
             overlap,
             overlap_active: 0,
+            shift,
             remainder,
             carry_len: 0,
             buffer_alignment: limits.buffer_alignment,
@@ -420,8 +522,8 @@ impl Channelizer {
             .saturating_mul(COMPLEX_F32_BYTES)
     }
 
-    /// Zero the overlap and remainder state so the next call starts a new
-    /// stream.
+    /// Zero the overlap, remainder, and frequency-shift phase state so the
+    /// next call starts a new stream.
     ///
     /// Records clears into `encoder`; nothing is submitted. Encode it after
     /// any work whose state update should be discarded and before the next
@@ -430,6 +532,11 @@ impl Channelizer {
         encoder.clear_buffer(&self.overlap[0], 0, None);
         encoder.clear_buffer(&self.overlap[1], 0, None);
         encoder.clear_buffer(&self.remainder, 0, None);
+        if let Some(shift) = &mut self.shift {
+            encoder.clear_buffer(&shift.counter[0], 0, None);
+            encoder.clear_buffer(&shift.counter[1], 0, None);
+            shift.active = 0;
+        }
         self.overlap_active = 0;
         self.carry_len = 0;
     }
@@ -666,23 +773,47 @@ impl Channelizer {
 
             // Pairwise 50% overlap-add from the time rows in buffer 0 into the
             // stream in buffer 1. The last pair writes the next call's state
-            // into the other ping-pong buffer.
-            let overlap = self.bind_group(
-                device,
-                &self.overlap_layout,
-                "wgpu-sdr channelizer overlap",
-                &[
-                    wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
-                    wgpu::BindingResource::Buffer(scratch_bindings[1].clone()),
-                    self.overlap[active_overlap].as_entire_binding(),
-                    self.overlap[next_overlap].as_entire_binding(),
-                ],
-            );
-            pass.set_pipeline(&self.overlap_pipeline);
-            pass.set_bind_group(0, &overlap, &[]);
-            pass.dispatch_workgroups((self.length / 2).div_ceil(WORKGROUP_SIZE), pairs_u32, 1);
+            // into the other ping-pong buffer. When a frequency shift is
+            // configured, the same kernel also multiplies each stream sample by
+            // its phasor and advances the sample counter.
+            let overlap_size = (self.length / 2).div_ceil(WORKGROUP_SIZE);
+            if let Some(shift) = &self.shift {
+                let overlap = self.bind_group(
+                    device,
+                    &shift.layout,
+                    "wgpu-sdr channelizer shifted overlap",
+                    &[
+                        wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
+                        wgpu::BindingResource::Buffer(scratch_bindings[1].clone()),
+                        self.overlap[active_overlap].as_entire_binding(),
+                        self.overlap[next_overlap].as_entire_binding(),
+                        shift.counter[shift.active].as_entire_binding(),
+                        shift.counter[1 - shift.active].as_entire_binding(),
+                    ],
+                );
+                pass.set_pipeline(&shift.pipeline);
+                pass.set_bind_group(0, &overlap, &[]);
+            } else {
+                let overlap = self.bind_group(
+                    device,
+                    &self.overlap_layout,
+                    "wgpu-sdr channelizer overlap",
+                    &[
+                        wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
+                        wgpu::BindingResource::Buffer(scratch_bindings[1].clone()),
+                        self.overlap[active_overlap].as_entire_binding(),
+                        self.overlap[next_overlap].as_entire_binding(),
+                    ],
+                );
+                pass.set_pipeline(&self.overlap_pipeline);
+                pass.set_bind_group(0, &overlap, &[]);
+            }
+            pass.dispatch_workgroups(overlap_size, pairs_u32, 1);
         }
         self.overlap_active = next_overlap;
+        if let Some(shift) = &mut self.shift {
+            shift.active = 1 - shift.active;
+        }
 
         // Repack the reduced stream into full M-sample output rows. When the
         // old remainder plus this call's stream is shorter than one chunk, the
@@ -996,6 +1127,99 @@ fn main(
     )
 }
 
+/// WGSL for the pairwise overlap-add with an output frequency shift fused in.
+///
+/// Each emitted stream sample is multiplied by `exp(j * omega * n)`, where `n`
+/// is the sample's index in the continuous output stream. The phase is
+/// evaluated from a 32-bit sample counter using a fixed-point increment, so no
+/// `f32` phasor is accumulated from sample to sample. The counter is advanced
+/// by one call's sample count in the same dispatch.
+fn overlap_shader_shifted(k: u32, step: u32, residual: f32) -> String {
+    let half = k / 2;
+    format!(
+        r#"
+@group(0) @binding(0) var<storage, read> time: array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read_write> stream: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read> previous: array<vec2<f32>>;
+@group(0) @binding(3) var<storage, read_write> next: array<vec2<f32>>;
+@group(0) @binding(4) var<storage, read> counter: array<u32>;
+@group(0) @binding(5) var<storage, read_write> counter_next: array<u32>;
+
+const K: u32 = {k}u;
+const HALF: u32 = {half}u;
+const STEP: u32 = {step}u;
+const RESIDUAL: f32 = {residual:?};
+const INV_2_32: f32 = 2.3283064365386963e-10;
+const TAU: f32 = 6.2831855;
+
+{cmul}
+
+// e^(j * omega * n) from the exact sample index `n`. The fixed-point increment
+// is `STEP / 2^32 + RESIDUAL` cycles per sample; the wrapping multiply yields
+// the fractional cycle count without accumulating rounding error.
+fn shift_phasor(n: u32) -> vec2<f32> {{
+    let product = STEP * n;
+    let cycles = fract(f32(product) * INV_2_32 + RESIDUAL * f32(n));
+    let angle = TAU * cycles;
+    return vec2<f32>(cos(angle), sin(angle));
+}}
+
+@compute @workgroup_size({workgroup_size}, 1, 1)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {{
+    let index = gid.x;
+    let pair = gid.y;
+    if (index >= HALF) {{ return; }}
+    let pairs = groups.y;
+
+    let row0 = pair * 2u;
+    let row1 = row0 + 1u;
+    let a0 = time[row0 * K + index];
+    let b0 = time[row0 * K + HALF + index];
+    let a1 = time[row1 * K + index];
+    let b1 = time[row1 * K + HALF + index];
+
+    var pending: vec2<f32>;
+    var overlap: vec2<f32>;
+    if (pair == 0u) {{
+        pending = previous[index];
+        overlap = previous[HALF + index];
+    }} else {{
+        let earlier_row = row0 - 2u;
+        let middle_row = row0 - 1u;
+        pending = time[earlier_row * K + HALF + index] + time[middle_row * K + index];
+        overlap = time[middle_row * K + HALF + index];
+    }}
+
+    let base = counter[0];
+    let first_index = base + pair * K + index;
+    let second_index = base + pair * K + HALF + index;
+    stream[pair * K + index] = cmul(pending, shift_phasor(first_index));
+    stream[pair * K + HALF + index] =
+        cmul(overlap + a0, shift_phasor(second_index));
+
+    if (pair == pairs - 1u) {{
+        next[index] = b0 + a1;
+        next[HALF + index] = b1;
+    }}
+    // Advance the stream counter once per call. Writing the inactive buffer
+    // keeps the read above race-free.
+    if (pair == 0u && index == 0u) {{
+        counter_next[0] = base + pairs * K;
+    }}
+}}
+"#,
+        k = k,
+        half = half,
+        step = step,
+        residual = residual,
+        cmul = CMUL_WGSL,
+        workgroup_size = WORKGROUP_SIZE,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1032,6 +1256,11 @@ mod tests {
             validate(&shared::bluestein_multiply_shader(padded, WORKGROUP_SIZE));
             validate(&postprocess_shader(k as u32, padded));
             validate(&overlap_shader(k as u32));
+            validate(&overlap_shader_shifted(
+                k as u32,
+                shift_phase(0.123).step,
+                shift_phase(0.123).residual,
+            ));
 
             for stage in plan.fft_plan().stages() {
                 validate(&crate::kernels::render_plain_stage(

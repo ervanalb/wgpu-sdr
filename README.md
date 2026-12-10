@@ -135,8 +135,9 @@ processors between calls:
 Converts a stream of complex spectra (typically the STFT output) back to a
 complex time-domain signal at a reduced rate. Construction parameters are the
 selected bin range `start_bin..start_bin + N`, left/right zero padding `L` and
-`R`, and the output row length `M`; the synthesis transform length
-`K = L + N + R` must be even.
+`R`, the output row length `M`, and an optional frequency shift `omega`
+(radians per output sample); the synthesis transform length `K = L + N + R`
+must be even.
 
 For each input row the processor:
 
@@ -163,10 +164,20 @@ rate is `K / C` times the original, so `K < C` decimates and `K > C`
 interpolates. `L = R` centers the selected band at DC; `L - R` shifts its
 center.
 
-The persistent overlap-add and remainder state live in processor-owned buffers;
-`Channelizer::reset_state` starts a new stream. Because the remainder changes
-`output_chunks`, query `Channelizer::output_size(rows)` (or
-`output_chunks(rows)`) immediately before `encode`.
+When `omega` is non-zero, the emitted stream is multiplied by
+`exp(j * omega * n)`, with `n` counting output samples across calls; this is a
+fused multiply in the overlap-add kernel. The phase state is the exact number
+of samples produced so far, kept as a 32-bit counter and advanced once per
+call, and each sample's phase is computed from a fixed-point cycle increment.
+No `f32` phasor is accumulated sample by sample, so long streams do not drift.
+Passing `omega = 0` compiles the shift out. The counter wraps after `2^32`
+output samples.
+
+The persistent overlap-add, remainder, and shift-phase state live in
+processor-owned buffers; `Channelizer::reset_state` starts a new stream.
+Because the remainder changes `output_chunks`, query
+`Channelizer::output_size(rows)` (or `output_chunks(rows)`) immediately before
+`encode`.
 
 Buffer contract for `n` input rows (`n` even; all slices must not alias):
 
