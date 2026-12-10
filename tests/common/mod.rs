@@ -239,7 +239,7 @@ pub fn reference_reassigned(stream: &[(f64, f64)], chunk: usize) -> Vec<[f64; 3]
 pub fn check_reassigned<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &ReassignedSpectrogram<T>,
+    processor: &mut ReassignedSpectrogram<T>,
     chunk: usize,
     chunks: usize,
     samples: &[u8],
@@ -431,7 +431,7 @@ pub fn stft_f32_output(
     chunks: usize,
     samples: &[f32],
 ) -> Vec<f32> {
-    let stft = Stft::<f32>::new(device, chunk).expect("Stft::new");
+    let mut stft = Stft::<f32>::new(device, chunk).expect("Stft::new");
     let input_bytes = bytemuck::cast_slice::<f32, u8>(samples).len() as u64;
     let input = storage_buffer(device, input_bytes, "stft input");
     queue.write_buffer(&input, 0, bytemuck::cast_slice(samples));
@@ -508,7 +508,7 @@ pub fn f32_samples(count: usize) -> Vec<f32> {
 pub fn check_stft<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    stft: &Stft<T>,
+    stft: &mut Stft<T>,
     chunk: usize,
     chunks: usize,
     samples: &[u8],

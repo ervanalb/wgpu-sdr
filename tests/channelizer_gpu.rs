@@ -20,7 +20,7 @@ fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
 fn run_channelizer(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &Channelizer,
+    processor: &mut Channelizer,
     spectra: &[f32],
     width: usize,
     rows: usize,
@@ -101,9 +101,9 @@ fn channelizer_matches_the_host_reference() {
 
     for (width, start, n_bins, left, right, output_chunk, rows) in configs {
         let samples = f32_samples(rows * width * 2);
-        let processor =
+        let mut processor =
             Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
-        let actual = run_channelizer(&device, &queue, &processor, &samples, width, rows);
+        let actual = run_channelizer(&device, &queue, &mut processor, &samples, width, rows);
 
         let k = left + n_bins + right;
         let (expected, _, _) = reference_channelizer(
@@ -138,7 +138,8 @@ fn channelizer_preserves_carry_and_overlap_across_calls() {
 
     let samples = f32_samples(rows * width * 2);
     let spectra = complex_f64(&samples);
-    let processor = Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+    let mut processor =
+        Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
 
     let mut reference_carry: Vec<Complex<f64>> = Vec::new();
     let mut reference_overlap = zeros(k);
@@ -147,7 +148,7 @@ fn channelizer_preserves_carry_and_overlap_across_calls() {
 
     for (part_index, &part) in parts.iter().enumerate() {
         let call_samples = &samples[offset * width * 2..(offset + part) * width * 2];
-        let actual = run_channelizer(&device, &queue, &processor, call_samples, width, part);
+        let actual = run_channelizer(&device, &queue, &mut processor, call_samples, width, part);
         let (expected, carry, overlap) = reference_channelizer(
             &spectra[offset * width..(offset + part) * width],
             width,
@@ -198,7 +199,8 @@ fn channelizer_accumulates_a_remainder_across_short_calls() {
 
     let samples = f32_samples(calls * rows_per_call * width * 2);
     let spectra = complex_f64(&samples);
-    let processor = Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+    let mut processor =
+        Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
 
     let mut carry: Vec<Complex<f64>> = Vec::new();
     let mut overlap = zeros(k);
@@ -210,7 +212,7 @@ fn channelizer_accumulates_a_remainder_across_short_calls() {
         let actual = run_channelizer(
             &device,
             &queue,
-            &processor,
+            &mut processor,
             call_samples,
             width,
             rows_per_call,
@@ -258,9 +260,9 @@ fn channelizer_reconstructs_a_full_band_stft() {
     let samples = f32_samples(chunks * chunk * 2);
 
     let spectra = stft_f32_output(&device, &queue, chunk, chunks, &samples);
-    let processor = Channelizer::new(&device, 0, chunk, 0, 0, chunk).unwrap();
+    let mut processor = Channelizer::new(&device, 0, chunk, 0, 0, chunk).unwrap();
     let rows = 2 * chunks;
-    let output = run_channelizer(&device, &queue, &processor, &spectra, chunk, rows);
+    let output = run_channelizer(&device, &queue, &mut processor, &spectra, chunk, rows);
 
     // One chunk of delay: the first output chunk is the implicit silence
     // prefix, each later chunk is the previous input chunk, and the last input
@@ -308,7 +310,8 @@ fn channelizer_validates_configuration_and_slices() {
     let width = 16usize;
     let rows = 4usize;
     let (start, n_bins, left, right, output_chunk) = (10usize, 4usize, 2usize, 2usize, 8usize);
-    let processor = Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
+    let mut processor =
+        Channelizer::new(&device, start, n_bins, left, right, output_chunk).unwrap();
     let chunks = processor.output_chunks(rows as u64);
     let output_size = processor.output_size(rows as u64);
     let scratch_size = processor.scratch_size(rows as u64);
@@ -323,9 +326,9 @@ fn channelizer_validates_configuration_and_slices() {
     let scratch0 = storage_buffer(&device, scratch_size, "scratch0");
     let scratch1 = storage_buffer(&device, scratch_size, "scratch1");
 
-    let encode = |input: TypedBufferSlice<'_, Complex<f32>>,
-                  output: TypedBufferSlice<'_, Complex<f32>>,
-                  scratch: [wgpu::BufferSlice<'_>; 2]| {
+    let mut encode = |input: TypedBufferSlice<'_, Complex<f32>>,
+                      output: TypedBufferSlice<'_, Complex<f32>>,
+                      scratch: [wgpu::BufferSlice<'_>; 2]| {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("validation"),
         });

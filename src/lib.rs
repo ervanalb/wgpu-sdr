@@ -36,9 +36,9 @@
 //!   (and `&Queue` only when uploading initial data requires it),
 //! - [`Stft::scratch_size`] (and similar helpers) to size each required
 //!   scratch buffer,
-//! - `encode(device, input, output, scratch, &mut CommandEncoder)`, which
-//!   validates the buffer slices and records every dispatch into the caller's
-//!   encoder. Processors may take one or more scratch slices.
+//! - `encode(&mut self, device, input, output, scratch, &mut CommandEncoder)`,
+//!   which validates the buffer slices and records every dispatch into the
+//!   caller's encoder. Processors may take one or more scratch slices.
 //!
 //! `encode` never mutates the input, so the same input can feed several
 //! processors. Scratch memory is never assumed to be initialized and never
@@ -61,7 +61,7 @@
 //!
 //! # async fn example(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu_sdr::Result<()> {
 //! // A 1024-point complex STFT over f32 samples.
-//! let stft = Stft::<f32>::new(device, 1024)?;
+//! let mut stft = Stft::<f32>::new(device, 1024)?;
 //!
 //! // Caller-owned buffers; only `encode` ties them to an operation.
 //! let input = device.create_buffer(&wgpu::BufferDescriptor {

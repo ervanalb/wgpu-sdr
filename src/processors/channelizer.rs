@@ -82,8 +82,6 @@
 //! and copied from, so each needs `STORAGE` and
 //! [`COPY_SRC`](wgpu::BufferUsages::COPY_SRC).
 
-use std::cell::Cell;
-
 use num_complex::Complex;
 
 use crate::error::{Error, Result};
@@ -130,15 +128,14 @@ pub struct Channelizer {
     /// active buffer while the last pair writes the other one.
     overlap: [wgpu::Buffer; 2],
     /// Index of the active buffer in the overlap-state ping-pong pair.
-    overlap_active: Cell<usize>,
+    overlap_active: usize,
     /// Output remainder of fewer than `M` samples.
     remainder: wgpu::Buffer,
     /// Number of valid samples in `remainder`.
     ///
-    /// `encode` takes `&self`, so this CPU-side count uses interior mutability
-    /// and is updated after each call; `output_chunks` reads it to report
-    /// exact output sizes.
-    carry_len: Cell<u32>,
+    /// `encode` updates this after each call; `output_chunks` reads it to
+    /// report exact output sizes.
+    carry_len: u32,
 
     buffer_alignment: u64,
     max_frames: u32,
@@ -376,9 +373,9 @@ impl Channelizer {
             overlap_pipeline,
             fft_stages,
             overlap,
-            overlap_active: Cell::new(0),
+            overlap_active: 0,
             remainder,
-            carry_len: Cell::new(0),
+            carry_len: 0,
             buffer_alignment: limits.buffer_alignment,
             max_frames: limits.max_frames,
             max_binding_size: limits.max_binding_size,
@@ -398,7 +395,7 @@ impl Channelizer {
     /// `encode` updates; query this immediately before `encode`.
     pub fn output_chunks(&self, input_rows: u64) -> u64 {
         let produced = (input_rows / 2).saturating_mul(u64::from(self.length));
-        let total = u64::from(self.carry_len.get()).saturating_add(produced);
+        let total = u64::from(self.carry_len).saturating_add(produced);
         total / u64::from(self.output_chunk)
     }
 
@@ -429,12 +426,12 @@ impl Channelizer {
     /// Records clears into `encoder`; nothing is submitted. Encode it after
     /// any work whose state update should be discarded and before the next
     /// [`Channelizer::encode`].
-    pub fn reset_state(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn reset_state(&mut self, encoder: &mut wgpu::CommandEncoder) {
         encoder.clear_buffer(&self.overlap[0], 0, None);
         encoder.clear_buffer(&self.overlap[1], 0, None);
         encoder.clear_buffer(&self.remainder, 0, None);
-        self.overlap_active.set(0);
-        self.carry_len.set(0);
+        self.overlap_active = 0;
+        self.carry_len = 0;
     }
 
     /// Record the channelizer into `encoder`.
@@ -458,7 +455,7 @@ impl Channelizer {
     /// and the number of rows must be even (the overlap-add consumes pairs).
     /// Nothing is submitted; the caller finishes and submits the encoder.
     pub fn encode(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         input: TypedBufferSlice<'_, Complex<f32>>,
         output: TypedBufferSlice<'_, Complex<f32>>,
@@ -609,7 +606,8 @@ impl Channelizer {
         // the other buffer; the second chain therefore always ends in buffer 1.
         let first_result = self.fft_stages.len() % 2;
 
-        let next_overlap = 1 - self.overlap_active.get();
+        let active_overlap = self.overlap_active;
+        let next_overlap = 1 - active_overlap;
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -676,7 +674,7 @@ impl Channelizer {
                 &[
                     wgpu::BindingResource::Buffer(scratch_bindings[0].clone()),
                     wgpu::BindingResource::Buffer(scratch_bindings[1].clone()),
-                    self.overlap[self.overlap_active.get()].as_entire_binding(),
+                    self.overlap[active_overlap].as_entire_binding(),
                     self.overlap[next_overlap].as_entire_binding(),
                 ],
             );
@@ -684,7 +682,7 @@ impl Channelizer {
             pass.set_bind_group(0, &overlap, &[]);
             pass.dispatch_workgroups((self.length / 2).div_ceil(WORKGROUP_SIZE), pairs_u32, 1);
         }
-        self.overlap_active.set(next_overlap);
+        self.overlap_active = next_overlap;
 
         // Repack the reduced stream into full M-sample output rows. When the
         // old remainder plus this call's stream is shorter than one chunk, the
@@ -693,7 +691,7 @@ impl Channelizer {
         // before the remainder buffer is overwritten.
         let stream_source = &scratch[1];
         let stream_offset = stream_source.offset();
-        let carried = u64::from(self.carry_len.get());
+        let carried = u64::from(self.carry_len);
         let produced = pairs.saturating_mul(u64::from(self.length));
         let total = carried + produced;
         let chunk = u64::from(self.output_chunk);
@@ -749,7 +747,7 @@ impl Channelizer {
             );
         }
 
-        self.carry_len.set(remainder_len as u32);
+        self.carry_len = remainder_len as u32;
 
         Ok(())
     }

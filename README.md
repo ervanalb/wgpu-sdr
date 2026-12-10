@@ -34,11 +34,11 @@ A processor owns the GPU resources for one high-level operation: pipelines,
 bind-group layouts, windows, twiddle tables, persistent run-to-run state.
 Its constructor takes the configuration plus the `&Device` (and `&Queue` only
 when uploading initial data requires it).
-`encode(device, input, output, scratch, &mut CommandEncoder)` validates the
-caller's buffer slices and records every dispatch; nothing is submitted.
-Input and output are passed as `TypedBufferSlice` values, which record the
-element type (`num_complex::Complex<T>`) and a three-dimensional shape; scratch
-is one or more raw `wgpu::BufferSlice`s.
+`encode(&mut self, device, input, output, scratch, &mut CommandEncoder)`
+validates the caller's buffer slices and records every dispatch; nothing is
+submitted. Input and output are passed as `TypedBufferSlice` values, which
+record the element type (`num_complex::Complex<T>`) and a three-dimensional
+shape; scratch is one or more raw `wgpu::BufferSlice`s.
 
 Processor conventions:
 
@@ -182,7 +182,7 @@ Buffer contract for `n` input rows (`n` even; all slices must not alias):
 use wgpu_sdr::{Stft, TypedBufferSlice};
 
 fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
-    let stft = Stft::<f32>::new(device, 1024)?;
+    let mut stft = Stft::<f32>::new(device, 1024)?;
     let chunks = input.size() / stft.chunk_bytes();
 
     let output = device.create_buffer(&wgpu::BufferDescriptor {

@@ -19,11 +19,11 @@ fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
 fn f32_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usize) {
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
-    let stft = Stft::<f32>::new(device, chunk).expect("Stft::new");
+    let mut stft = Stft::<f32>::new(device, chunk).expect("Stft::new");
     check_stft(
         device,
         queue,
-        &stft,
+        &mut stft,
         chunk,
         chunks,
         bytemuck::cast_slice(&samples),
@@ -34,11 +34,11 @@ fn f32_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: us
 fn i8_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usize) {
     let samples = i8_samples(chunks * chunk * 2);
     let stream = stream_i8(&samples);
-    let stft = Stft::<i8>::new(device, chunk).expect("Stft::new");
+    let mut stft = Stft::<i8>::new(device, chunk).expect("Stft::new");
     check_stft(
         device,
         queue,
-        &stft,
+        &mut stft,
         chunk,
         chunks,
         bytemuck::cast_slice(&samples),
@@ -82,11 +82,11 @@ fn stft_uses_and_preserves_overlap_state_across_calls() {
 
     let f32_samples = f32_samples(chunks * chunk * 2);
     let f32_stream = stream_f32(&f32_samples);
-    let f32_stft = Stft::<f32>::new(&device, chunk).unwrap();
+    let mut f32_stft = Stft::<f32>::new(&device, chunk).unwrap();
     state_continuation(
         &device,
         &queue,
-        &f32_stft,
+        &mut f32_stft,
         bytemuck::cast_slice(&f32_samples).to_vec(),
         &f32_stream,
         (chunk, chunks, split),
@@ -94,11 +94,11 @@ fn stft_uses_and_preserves_overlap_state_across_calls() {
 
     let i8_samples = i8_samples(chunks * chunk * 2);
     let i8_stream = stream_i8(&i8_samples);
-    let i8_stft = Stft::<i8>::new(&device, chunk).unwrap();
+    let mut i8_stft = Stft::<i8>::new(&device, chunk).unwrap();
     state_continuation(
         &device,
         &queue,
-        &i8_stft,
+        &mut i8_stft,
         bytemuck::cast_slice(&i8_samples).to_vec(),
         &i8_stream,
         (chunk, chunks, split),
@@ -108,7 +108,7 @@ fn stft_uses_and_preserves_overlap_state_across_calls() {
 fn state_continuation<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    stft: &Stft<T>,
+    stft: &mut Stft<T>,
     all_bytes: Vec<u8>,
     stream: &[(f64, f64)],
     dims: (usize, usize, usize),
@@ -192,7 +192,7 @@ fn stft_accepts_nonzero_but_aligned_slice_offsets() {
 
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
-    let stft = Stft::<f32>::new(&device, chunk).unwrap();
+    let mut stft = Stft::<f32>::new(&device, chunk).unwrap();
     let chunk_bytes = stft.chunk_bytes();
     let input_size = chunks as u64 * chunk_bytes;
     let output_size = stft.output_size(chunks as u64);
@@ -248,7 +248,7 @@ fn stft_reset_state_starts_a_new_stream() {
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
 
-    let stft = Stft::<f32>::new(&device, chunk).unwrap();
+    let mut stft = Stft::<f32>::new(&device, chunk).unwrap();
     let input = storage_buffer(
         &device,
         bytemuck::cast_slice::<f32, u8>(&samples).len() as u64,
@@ -299,7 +299,7 @@ fn stft_does_not_mutate_the_input() {
     let samples = i8_samples(chunks * chunk * 2);
     let bytes = bytemuck::cast_slice(&samples).to_vec();
 
-    let stft = Stft::<i8>::new(&device, chunk).unwrap();
+    let mut stft = Stft::<i8>::new(&device, chunk).unwrap();
     let input = storage_buffer(&device, bytes.len() as u64, "input");
     queue.write_buffer(&input, 0, &bytes);
     let output = storage_buffer(&device, stft.output_size(chunks as u64), "output");
@@ -352,7 +352,7 @@ fn stft_uses_only_the_shaped_region_of_a_larger_slice() {
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
 
-    let stft = Stft::<f32>::new(&device, chunk).unwrap();
+    let mut stft = Stft::<f32>::new(&device, chunk).unwrap();
     let chunk_bytes = stft.chunk_bytes();
     let input_bytes = chunks as u64 * chunk_bytes;
     let output_bytes = stft.output_size(chunks as u64);
@@ -395,7 +395,7 @@ fn stft_validates_slices() {
     let Some((device, _queue)) = setup() else {
         return;
     };
-    let stft = Stft::<f32>::new(&device, 64).unwrap();
+    let mut stft = Stft::<f32>::new(&device, 64).unwrap();
     let chunk_bytes = stft.chunk_bytes();
     let output_size = stft.output_size(1);
     let scratch_size = stft.scratch_size(1);
@@ -407,9 +407,9 @@ fn stft_validates_slices() {
     let input_shape = [1, 64, 1];
     let output_shape = [2, 64, 1];
 
-    let encode = |input: TypedBufferSlice<'_, Complex<f32>>,
-                  output: TypedBufferSlice<'_, Complex<f32>>,
-                  scratch: wgpu::BufferSlice<'_>| {
+    let mut encode = |input: TypedBufferSlice<'_, Complex<f32>>,
+                      output: TypedBufferSlice<'_, Complex<f32>>,
+                      scratch: wgpu::BufferSlice<'_>| {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("validation"),
         });
@@ -504,7 +504,7 @@ fn stft_rejects_too_many_frames() {
     if max > 1 << 20 {
         return;
     }
-    let stft = Stft::<i8>::new(&device, 2).unwrap();
+    let mut stft = Stft::<i8>::new(&device, 2).unwrap();
     let chunks = (u64::from(max) / 2 + 1) as usize;
     let input_bytes = chunks as u64 * stft.chunk_bytes();
     let input = storage_buffer(&device, input_bytes, "input");

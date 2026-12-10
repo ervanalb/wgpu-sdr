@@ -25,12 +25,14 @@
 //!   with other processors. A processor may require several *distinct* scratch
 //!   buffers; this keeps source and destination bindings disjoint within a
 //!   dispatch.
-//! - **Encoding.** `encode(device, input, output, scratch, &mut
+//! - **Encoding.** `encode(&mut self, device, input, output, scratch, &mut
 //!   CommandEncoder)` validates the caller's buffer slices and records every
 //!   dispatch into the provided encoder. Input and output are typed
 //!   [`TypedBufferSlice`](crate::TypedBufferSlice)s, so the element type and
 //!   three-dimensional shape are checked by the type system and by `encode`;
-//!   scratch stays raw [`wgpu::BufferSlice`]s. Nothing is submitted, which
+//!   scratch stays raw [`wgpu::BufferSlice`]s. `&mut self` leaves room for
+//!   CPU-side bookkeeping such as output-size counts. Nothing is submitted,
+//!   which
 //!   keeps the crate equally usable on native and on the web. Processors do
 //!   not retain the device or queue; callers pass them in where needed, and
 //!   the device must match the one used at construction.

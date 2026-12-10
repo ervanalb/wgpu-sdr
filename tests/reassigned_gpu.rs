@@ -22,11 +22,11 @@ fn setup() -> Option<(wgpu::Device, wgpu::Queue)> {
 fn f32_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usize) {
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
-    let processor = ReassignedSpectrogram::<f32>::new(device, chunk).expect("new");
+    let mut processor = ReassignedSpectrogram::<f32>::new(device, chunk).expect("new");
     check_reassigned(
         device,
         queue,
-        &processor,
+        &mut processor,
         chunk,
         chunks,
         bytemuck::cast_slice(&samples),
@@ -37,11 +37,11 @@ fn f32_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: us
 fn i8_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: usize) {
     let samples = i8_samples(chunks * chunk * 2);
     let stream = stream_i8(&samples);
-    let processor = ReassignedSpectrogram::<i8>::new(device, chunk).expect("new");
+    let mut processor = ReassignedSpectrogram::<i8>::new(device, chunk).expect("new");
     check_reassigned(
         device,
         queue,
-        &processor,
+        &mut processor,
         chunk,
         chunks,
         bytemuck::cast_slice(&samples),
@@ -83,7 +83,7 @@ fn tone_case(device: &wgpu::Device, queue: &wgpu::Queue, chunk: usize, chunks: u
         samples.push(phase.sin() as f32);
     }
 
-    let processor = ReassignedSpectrogram::<f32>::new(device, chunk).unwrap();
+    let mut processor = ReassignedSpectrogram::<f32>::new(device, chunk).unwrap();
     let input = storage_buffer(
         device,
         bytemuck::cast_slice::<f32, u8>(&samples).len() as u64,
@@ -165,11 +165,11 @@ fn reassigned_uses_and_preserves_overlap_state_across_calls() {
 
     let f32_samples = f32_samples(chunks * chunk * 2);
     let f32_stream = stream_f32(&f32_samples);
-    let f32_processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
+    let mut f32_processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
     state_continuation(
         &device,
         &queue,
-        &f32_processor,
+        &mut f32_processor,
         bytemuck::cast_slice(&f32_samples).to_vec(),
         &f32_stream,
         (chunk, chunks, split),
@@ -177,11 +177,11 @@ fn reassigned_uses_and_preserves_overlap_state_across_calls() {
 
     let i8_samples = i8_samples(chunks * chunk * 2);
     let i8_stream = stream_i8(&i8_samples);
-    let i8_processor = ReassignedSpectrogram::<i8>::new(&device, chunk).unwrap();
+    let mut i8_processor = ReassignedSpectrogram::<i8>::new(&device, chunk).unwrap();
     state_continuation(
         &device,
         &queue,
-        &i8_processor,
+        &mut i8_processor,
         bytemuck::cast_slice(&i8_samples).to_vec(),
         &i8_stream,
         (chunk, chunks, split),
@@ -191,7 +191,7 @@ fn reassigned_uses_and_preserves_overlap_state_across_calls() {
 fn state_continuation<T>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    processor: &ReassignedSpectrogram<T>,
+    processor: &mut ReassignedSpectrogram<T>,
     all_bytes: Vec<u8>,
     stream: &[(f64, f64)],
     dims: (usize, usize, usize),
@@ -275,7 +275,7 @@ fn reassigned_reset_state_starts_a_new_stream() {
     let samples = f32_samples(chunks * chunk * 2);
     let stream = stream_f32(&samples);
 
-    let processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
+    let mut processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
     let input = storage_buffer(
         &device,
         bytemuck::cast_slice::<f32, u8>(&samples).len() as u64,
@@ -324,7 +324,7 @@ fn reassigned_does_not_mutate_the_input() {
     let samples = i8_samples(chunks * chunk * 2);
     let bytes = bytemuck::cast_slice(&samples).to_vec();
 
-    let processor = ReassignedSpectrogram::<i8>::new(&device, chunk).unwrap();
+    let mut processor = ReassignedSpectrogram::<i8>::new(&device, chunk).unwrap();
     let input = storage_buffer(&device, bytes.len() as u64, "input");
     queue.write_buffer(&input, 0, &bytes);
     let output = storage_buffer(&device, processor.output_size(chunks as u64), "output");
@@ -360,7 +360,7 @@ fn reassigned_validates_slices() {
     let Some((device, _queue)) = setup() else {
         return;
     };
-    let processor = ReassignedSpectrogram::<f32>::new(&device, 64).unwrap();
+    let mut processor = ReassignedSpectrogram::<f32>::new(&device, 64).unwrap();
     let chunk_bytes = processor.chunk_bytes();
     let output_size = processor.output_size(1);
     let scratch_size = processor.scratch_size(1);
@@ -373,9 +373,9 @@ fn reassigned_validates_slices() {
     let input_shape = [1, 64, 1];
     let output_shape = [2, 64, 1];
 
-    let encode = |input: TypedBufferSlice<'_, Complex<f32>>,
-                  output: TypedBufferSlice<'_, ReassignedBin>,
-                  scratch: [wgpu::BufferSlice<'_>; 4]| {
+    let mut encode = |input: TypedBufferSlice<'_, Complex<f32>>,
+                      output: TypedBufferSlice<'_, ReassignedBin>,
+                      scratch: [wgpu::BufferSlice<'_>; 4]| {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("validation"),
         });
@@ -497,7 +497,7 @@ fn reassigned_impulse_time_lands_on_the_impulse() {
         let mut samples = vec![0.0f32; chunks * chunk * 2];
         samples[position * 2] = 1.0;
 
-        let processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
+        let mut processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
         let input = storage_buffer(
             &device,
             bytemuck::cast_slice::<f32, u8>(&samples).len() as u64,
@@ -565,7 +565,7 @@ fn reassigned_power_matches_stft() {
     );
     queue.write_buffer(&input, 0, bytemuck::cast_slice(&samples));
 
-    let stft = Stft::<f32>::new(&device, chunk).unwrap();
+    let mut stft = Stft::<f32>::new(&device, chunk).unwrap();
     let stft_output = storage_buffer(&device, stft.output_size(chunks as u64), "stft output");
     let stft_scratch = storage_buffer(
         &device,
@@ -585,7 +585,7 @@ fn reassigned_power_matches_stft() {
     .unwrap();
     submit(&device, &queue, encoder);
 
-    let processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
+    let mut processor = ReassignedSpectrogram::<f32>::new(&device, chunk).unwrap();
     let output = storage_buffer(&device, processor.output_size(chunks as u64), "output");
     let scratch = scratch_buffers(&device, processor.scratch_size(chunks as u64), 4, "scratch");
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {

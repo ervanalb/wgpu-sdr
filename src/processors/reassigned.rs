@@ -139,7 +139,7 @@ fn store_reassigned(frame: u32, index: u32, value: vec2<f32>) {
 /// use wgpu_sdr::{ReassignedSpectrogram, ReassignedBin, TypedBufferSlice};
 ///
 /// # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
-/// let processor = ReassignedSpectrogram::<i8>::new(device, 512)?;
+/// let mut processor = ReassignedSpectrogram::<i8>::new(device, 512)?;
 /// let chunks = input.size() as usize / processor.chunk_bytes() as usize;
 /// let output = device.create_buffer(&wgpu::BufferDescriptor {
 ///     label: Some("reassigned output"),
@@ -362,7 +362,7 @@ impl<T> ReassignedSpectrogram<T> {
     /// Records a clear into `encoder`; nothing is submitted. Encode it after
     /// any work whose state update should be discarded and before the next
     /// [`ReassignedSpectrogram::encode`].
-    pub fn reset_state(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn reset_state(&mut self, encoder: &mut wgpu::CommandEncoder) {
         encoder.clear_buffer(&self.state, 0, None);
     }
 
@@ -394,7 +394,7 @@ impl<T> ReassignedSpectrogram<T> {
     /// `device` must be the device this processor was constructed with; it is
     /// used only to create the per-call bind groups and is not retained.
     pub fn encode(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         input: TypedBufferSlice<'_, Complex<T>>,
         output: TypedBufferSlice<'_, ReassignedBin>,
