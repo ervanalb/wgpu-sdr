@@ -9,6 +9,51 @@
 //! right_pad` is the number of non-redundant bins, and each pair of input rows
 //! produces `2 * (S - 1)` real samples.
 //!
+//! # Example
+//!
+//! ```rust,no_run
+//! use wgpu_sdr::{RealIstft, TypedBufferSlice};
+//!
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, spectra: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! // 513 one-sided bins; select the upper half.
+//! let mut istft = RealIstft::new(device, 256, 257, 0, 0, 512)?;
+//!
+//! let rows = 8u64; // must be even
+//! let output_chunks = istft.output_chunks(rows);
+//! let output = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("real istft output"),
+//!     size: istft.output_size(rows),
+//!     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+//!     mapped_at_creation: false,
+//! });
+//! let scratch_size = istft.scratch_size(rows);
+//! let scratch: Vec<wgpu::Buffer> = (0..2)
+//!     .map(|_| {
+//!         device.create_buffer(&wgpu::BufferDescriptor {
+//!             label: Some("real istft scratch"),
+//!             size: scratch_size,
+//!             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+//!             mapped_at_creation: false,
+//!         })
+//!     })
+//!     .collect();
+//!
+//! let mut encoder = device.create_command_encoder(&Default::default());
+//! istft.encode(
+//!     device,
+//!     TypedBufferSlice::new(spectra.slice(..), [rows, 513, 1])?,
+//!     TypedBufferSlice::new(
+//!         output.slice(..),
+//!         [output_chunks, u64::from(istft.output_chunk()), 1],
+//!     )?,
+//!     [scratch[0].slice(..), scratch[1].slice(..)],
+//!     &mut encoder,
+//! )?;
+//! queue.submit([encoder.finish()]);
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Complex-to-real transform
 //!
 //! The selected bins are copied into a length-`S` one-sided synthesis spectrum
@@ -32,6 +77,21 @@
 //! [`RealIstft::reset_state`] starts a new stream. Because the remainder changes
 //! `output_chunks`, query [`RealIstft::output_size`] immediately before
 //! `encode`.
+//!
+//! # Buffer contract
+//!
+//! For `n` input rows (`n` even and non-zero; the slices must not alias):
+//!
+//! | buffer  | shape                                  | usage                |
+//! |---------|----------------------------------------|----------------------|
+//! | input   | `[n, input_width, 1]`                  | `STORAGE`            |
+//! | output  | `[output_chunks(n), output_chunk, 1]`  | `COPY_DST`           |
+//! | scratch | two distinct buffers                   | `STORAGE \| COPY_SRC` |
+//!
+//! Each scratch buffer needs at least [`RealIstft::scratch_size`]`(n)` bytes.
+//! `input_width` must be at least `start_bin + n_bins`; bins above `width` are
+//! treated as zero. Output holds real `f32` samples and is assembled with
+//! buffer copies, so it is never shader-bound.
 
 use num_complex::Complex;
 

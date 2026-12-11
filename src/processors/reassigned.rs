@@ -6,6 +6,53 @@
 //! energy's actual location. This sharpens a spectrogram without changing its
 //! framing.
 //!
+//! # Example
+//!
+//! ```rust,no_run
+//! use wgpu_sdr::{ReassignedBin, ReassignedSpectrogram, TypedBufferSlice};
+//!
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! let mut processor = ReassignedSpectrogram::<f32>::new(device, 1024)?;
+//! let chunks = input.size() / processor.chunk_bytes();
+//!
+//! let output = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("reassigned output"),
+//!     size: processor.output_size(chunks),
+//!     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+//!     mapped_at_creation: false,
+//! });
+//! // Reassignment interleaves three FFTs, so it needs four distinct
+//! // scratch buffers of one spectrum each.
+//! let scratch_size = processor.scratch_size(chunks);
+//! let scratch: Vec<wgpu::Buffer> = (0..4)
+//!     .map(|_| {
+//!         device.create_buffer(&wgpu::BufferDescriptor {
+//!             label: Some("reassigned scratch"),
+//!             size: scratch_size,
+//!             usage: wgpu::BufferUsages::STORAGE,
+//!             mapped_at_creation: false,
+//!         })
+//!     })
+//!     .collect();
+//!
+//! let mut encoder = device.create_command_encoder(&Default::default());
+//! processor.encode(
+//!     device,
+//!     TypedBufferSlice::new(input.slice(..), [chunks, 1024, 1])?,
+//!     TypedBufferSlice::<ReassignedBin>::new(output.slice(..), [2 * chunks, 1024, 1])?,
+//!     [
+//!         scratch[0].slice(..),
+//!         scratch[1].slice(..),
+//!         scratch[2].slice(..),
+//!         scratch[3].slice(..),
+//!     ],
+//!     &mut encoder,
+//! )?;
+//! queue.submit([encoder.finish()]);
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Definition
 //!
 //! Let `x[n]` be one frame of input (assembled exactly as for
@@ -62,6 +109,20 @@
 //! `[power, time_adjustment, frequency_adjustment]` (`[f32; 3]`). Frame `f`,
 //! bin `m` therefore lives at `(f * chunk_size + m) * 3` `f32`s into the
 //! output slice.
+//!
+//! # Buffer contract
+//!
+//! For `n` input chunks, with `sample_bytes` equal to `2` for `i8` input and
+//! `8` for `f32` input:
+//!
+//! | buffer  | shape                    | bytes                                          |
+//! |---------|--------------------------|------------------------------------------------|
+//! | input   | `[n, chunk_size, 1]`     | `n * chunk_size * sample_bytes`                |
+//! | output  | `[2 * n, chunk_size, 1]` | `2 * n * chunk_size * 12`                      |
+//! | scratch | four distinct buffers    | each [`ReassignedSpectrogram::scratch_size`]`(n)` |
+//!
+//! All underlying buffers need [`STORAGE`](wgpu::BufferUsages::STORAGE)
+//! usage. The four scratch buffers must not alias one another.
 
 use std::marker::PhantomData;
 
@@ -130,55 +191,9 @@ fn store_reassigned(frame: u32, index: u32, value: vec2<f32>) {
 /// `ReassignedSpectrogram::<f32>::new` or
 /// `ReassignedSpectrogram::<i8>::new`.
 ///
-/// See the [module documentation](self) for the transform's definition and
-/// the [processor conventions](crate::processors) for the shared API shape.
-///
-/// # Example
-///
-/// ```no_run
-/// use wgpu_sdr::{ReassignedSpectrogram, ReassignedBin, TypedBufferSlice};
-///
-/// # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
-/// let mut processor = ReassignedSpectrogram::<i8>::new(device, 512)?;
-/// let chunks = input.size() as usize / processor.chunk_bytes() as usize;
-/// let output = device.create_buffer(&wgpu::BufferDescriptor {
-///     label: Some("reassigned output"),
-///     size: processor.output_size(chunks as u64),
-///     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-///     mapped_at_creation: false,
-/// });
-/// let scratch_size = processor.scratch_size(chunks as u64);
-/// let scratch: Vec<wgpu::Buffer> = (0..4)
-///     .map(|_| {
-///         device.create_buffer(&wgpu::BufferDescriptor {
-///             label: Some("reassigned scratch"),
-///             size: scratch_size,
-///             usage: wgpu::BufferUsages::STORAGE,
-///             mapped_at_creation: false,
-///         })
-///     })
-///     .collect();
-///
-/// let mut encoder = device.create_command_encoder(&Default::default());
-/// processor.encode(
-///     device,
-///     TypedBufferSlice::new(input.slice(..), [chunks as u64, 512, 1])?,
-///     TypedBufferSlice::<ReassignedBin>::new(
-///         output.slice(..),
-///         [2 * chunks as u64, 512, 1],
-///     )?,
-///     [
-///         scratch[0].slice(..),
-///         scratch[1].slice(..),
-///         scratch[2].slice(..),
-///         scratch[3].slice(..),
-///     ],
-///     &mut encoder,
-/// )?;
-/// queue.submit([encoder.finish()]);
-/// # Ok(())
-/// # }
-/// ```
+/// See the [module documentation](self) for the transform's definition, an
+/// example, and the buffer contract, and the
+/// [processor conventions](crate::processors) for the shared API shape.
 #[derive(Debug)]
 pub struct ReassignedSpectrogram<T> {
     chunk_size: u32,

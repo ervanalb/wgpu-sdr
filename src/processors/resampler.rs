@@ -5,6 +5,40 @@
 //! cubic interpolation at position `m * rate`, where `rate` is fixed at
 //! construction: `rate > 1` lowers the sample rate and `rate < 1` raises it.
 //!
+//! # Example
+//!
+//! ```rust,no_run
+//! use wgpu_sdr::{Resampler, TypedBufferSlice};
+//!
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! // 48 kHz -> 44.1 kHz: one output per 48_000 / 44_100 input samples.
+//! let mut resampler = Resampler::new(device, 48_000.0 / 44_100.0)?;
+//! let input_samples = input.size() / 8; // complex f32
+//!
+//! let output = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("resampled"),
+//!     size: resampler.output_size(input_samples),
+//!     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+//!     mapped_at_creation: false,
+//! });
+//!
+//! let mut encoder = device.create_command_encoder(&Default::default());
+//! resampler.encode(
+//!     device,
+//!     TypedBufferSlice::new(input.slice(..), [input_samples, 1, 1])?,
+//!     TypedBufferSlice::new(
+//!         output.slice(..),
+//!         [resampler.output_len(input_samples), 1, 1],
+//!     )?,
+//!     &mut encoder,
+//! )?;
+//! queue.submit([encoder.finish()]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! `RealResampler` is the same processor for real `f32` samples.
+//!
 //! # Streaming
 //!
 //! Input may have any three-dimensional shape and is processed as raveled data.
@@ -20,6 +54,21 @@
 //! [`Resampler::reset_state`] starts a new one.
 //!
 //! `rate` must be finite and positive.
+//!
+//! # Buffer contract
+//!
+//! Input and output must not alias, and both need
+//! [`STORAGE`](wgpu::BufferUsages::STORAGE) usage.
+//!
+//! | call        | input shape       | output shape                        |
+//! |-------------|-------------------|-------------------------------------|
+//! | `encode`    | any               | `[output_len(n), 1, 1]`             |
+//! | `flush`     | —                 | `[flush_len(), 1, 1]`               |
+//!
+//! Input is processed as raveled data, so its shape is only a length contract;
+//! `n` is the number of elements (complex for [`Resampler`], real for
+//! [`RealResampler`]). Query `output_len`/`flush_len` immediately before the
+//! call that consumes them.
 
 use num_complex::Complex;
 use wgpu::util::DeviceExt;

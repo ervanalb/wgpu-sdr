@@ -24,6 +24,46 @@
 //! continue the stream seamlessly. It starts at zero, so the first output uses
 //! a previous phase of zero. Call [`FmDemodulator::reset_state`] to begin a
 //! new stream.
+//!
+//! # Example
+//!
+//! ```rust,no_run
+//! use wgpu_sdr::{FmDemodulator, TypedBufferSlice};
+//!
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! let samples = 4096u64;
+//! // Carrier offset of 0.1 rad/sample, full-channel deviation of pi.
+//! let mut demod = FmDemodulator::new(device, 0.1, std::f32::consts::PI)?;
+//! let output = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("fm output"),
+//!     size: demod.output_size(samples),
+//!     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+//!     mapped_at_creation: false,
+//! });
+//!
+//! let mut encoder = device.create_command_encoder(&Default::default());
+//! demod.encode(
+//!     device,
+//!     TypedBufferSlice::new(input.slice(..), [samples, 1, 1])?,
+//!     TypedBufferSlice::new(output.slice(..), [samples, 1, 1])?,
+//!     &mut encoder,
+//! )?;
+//! queue.submit([encoder.finish()]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Buffer contract
+//!
+//! Input holds complex `f32` samples and output holds real `f32` samples;
+//! both need [`STORAGE`](wgpu::BufferUsages::STORAGE) usage.
+//!
+//! | buffer | shape           | bytes          |
+//! |--------|-----------------|----------------|
+//! | input  | any             | `n * 8`        |
+//! | output | same as input   | `n * 4`        |
+//!
+//! Both are processed as raveled data, so the shape is only a length contract.
 
 use num_complex::Complex;
 
@@ -37,36 +77,9 @@ const F32_BYTES: u64 = 4;
 
 /// A streaming FM demodulator.
 ///
-/// See the [module documentation](self) for the definition and the
+/// See the [module documentation](self) for the definition, an example, and
+/// the buffer contract, and the
 /// [processor conventions](crate::processors) for the shared API shape.
-///
-/// # Example
-///
-/// ```no_run
-/// use wgpu_sdr::{Complex, FmDemodulator, TypedBufferSlice};
-///
-/// # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
-/// let samples = 4096u64;
-/// // Carrier offset of 0.1 rad/sample, full-channel deviation of pi.
-/// let mut demod = FmDemodulator::new(device, 0.1, std::f32::consts::PI)?;
-/// let output = device.create_buffer(&wgpu::BufferDescriptor {
-///     label: Some("fm output"),
-///     size: samples * 4,
-///     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-///     mapped_at_creation: false,
-/// });
-///
-/// let mut encoder = device.create_command_encoder(&Default::default());
-/// demod.encode(
-///     device,
-///     TypedBufferSlice::new(input.slice(..), [samples, 1, 1])?,
-///     TypedBufferSlice::new(output.slice(..), [samples, 1, 1])?,
-///     &mut encoder,
-/// )?;
-/// queue.submit([encoder.finish()]);
-/// # Ok(())
-/// # }
-/// ```
 #[derive(Debug)]
 pub struct FmDemodulator {
     /// Ping-pong buffers, each holding one `f32`: `arg(x[n-1])`.

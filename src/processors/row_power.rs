@@ -8,6 +8,44 @@
 //! slice of `f32` shaped `[rows, 1, 1]`, so output element `r` is
 //! `sum_{c} |input[r, c]|^2`. The processor is stateless and keeps no scratch
 //! memory; it is a single dispatch with one workgroup per row.
+//!
+//! # Example
+//!
+//! ```rust,no_run
+//! use wgpu_sdr::{RowPowerSum, TypedBufferSlice};
+//!
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! let rows = 8u64;
+//! let width = 256u64;
+//! let mut power = RowPowerSum::new(device)?;
+//! let output = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("row power"),
+//!     size: power.output_size(rows),
+//!     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+//!     mapped_at_creation: false,
+//! });
+//!
+//! let mut encoder = device.create_command_encoder(&Default::default());
+//! power.encode(
+//!     device,
+//!     TypedBufferSlice::new(input.slice(..), [rows, width, 1])?,
+//!     TypedBufferSlice::new(output.slice(..), [rows, 1, 1])?,
+//!     &mut encoder,
+//! )?;
+//! queue.submit([encoder.finish()]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Buffer contract
+//!
+//! For a block of `r` rows and width `w` (`w >= 1`), both slices need
+//! [`STORAGE`](wgpu::BufferUsages::STORAGE) usage:
+//!
+//! | buffer | shape       | bytes       |
+//! |--------|-------------|-------------|
+//! | input  | `[r, w, 1]` | `r * w * 8` |
+//! | output | `[r, 1, 1]` | `r * 4`     |
 
 use num_complex::Complex;
 
@@ -21,36 +59,9 @@ const F32_BYTES: u64 = 4;
 
 /// A row-wise power-sum processor.
 ///
-/// See the [module documentation](self) for the definition and the
+/// See the [module documentation](self) for the definition, an example, and
+/// the buffer contract, and the
 /// [processor conventions](crate::processors) for the shared API shape.
-///
-/// # Example
-///
-/// ```no_run
-/// use wgpu_sdr::{Complex, RowPowerSum, TypedBufferSlice};
-///
-/// # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
-/// let rows = 8u64;
-/// let width = 256u64;
-/// let mut power = RowPowerSum::new(device)?;
-/// let output = device.create_buffer(&wgpu::BufferDescriptor {
-///     label: Some("row power"),
-///     size: rows * 4,
-///     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-///     mapped_at_creation: false,
-/// });
-///
-/// let mut encoder = device.create_command_encoder(&Default::default());
-/// power.encode(
-///     device,
-///     TypedBufferSlice::new(input.slice(..), [rows, width, 1])?,
-///     TypedBufferSlice::new(output.slice(..), [rows, 1, 1])?,
-///     &mut encoder,
-/// )?;
-/// queue.submit([encoder.finish()]);
-/// # Ok(())
-/// # }
-/// ```
 #[derive(Debug)]
 pub struct RowPowerSum {
     bind_group_layout: wgpu::BindGroupLayout,

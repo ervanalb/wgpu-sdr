@@ -6,6 +6,42 @@
 //! thus normalized to `[-1, 1)` while complex `f32` samples pass through
 //! unchanged. Output is always complex `f32`.
 //!
+//! # Example
+//!
+//! ```rust,no_run
+//! use wgpu_sdr::{Stft, TypedBufferSlice};
+//!
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! // A 1024-point transform over complex f32 input.
+//! let mut stft = Stft::<f32>::new(device, 1024)?;
+//! let chunks = input.size() / stft.chunk_bytes();
+//!
+//! let output = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("stft output"),
+//!     size: stft.output_size(chunks),
+//!     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+//!     mapped_at_creation: false,
+//! });
+//! let scratch = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("stft scratch"),
+//!     size: stft.scratch_size(chunks),
+//!     usage: wgpu::BufferUsages::STORAGE,
+//!     mapped_at_creation: false,
+//! });
+//!
+//! let mut encoder = device.create_command_encoder(&Default::default());
+//! stft.encode(
+//!     device,
+//!     TypedBufferSlice::new(input.slice(..), [chunks, 1024, 1])?,
+//!     TypedBufferSlice::new(output.slice(..), [2 * chunks, 1024, 1])?,
+//!     scratch.slice(..),
+//!     &mut encoder,
+//! )?;
+//! queue.submit([encoder.finish()]);
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Frames
 //!
 //! The transform processes the input in contiguous *chunks* of `chunk_size`
@@ -45,6 +81,21 @@
 //! Output frames are packed back-to-back, each `chunk_size` complex `f32`
 //! samples in interleaved `[re, im, ...]` order. Frame `f`, bin `k` therefore
 //! lives at `(f * chunk_size + k) * 2` `f32`s into the output slice.
+//!
+//! # Buffer contract
+//!
+//! For `n` input chunks, with `sample_bytes` equal to `2` for `i8` input and
+//! `8` for `f32` input:
+//!
+//! | buffer  | shape                   | bytes                                            |
+//! |---------|-------------------------|--------------------------------------------------|
+//! | input   | `[n, chunk_size, 1]`    | `n * chunk_size * sample_bytes`                  |
+//! | output  | `[2 * n, chunk_size, 1]`| `2 * n * chunk_size * 8`                         |
+//! | scratch | raw                     | [`Stft::scratch_size`]`(n)` (zero for sizes 2, 4)|
+//!
+//! All underlying buffers need [`STORAGE`](wgpu::BufferUsages::STORAGE)
+//! usage. Only the region described by each typed slice's shape is used, so
+//! backing buffers may be larger.
 
 use std::marker::PhantomData;
 
@@ -61,42 +112,9 @@ use super::shared::{self, COMPLEX_F32_BYTES, InputKind, SHIFTED_STORE_DEFINITION
 /// [`Complex<T>`] samples; output buffers always hold `Complex<f32>`. Use
 /// `Stft::<f32>::new` or `Stft::<i8>::new`.
 ///
-/// See the [module documentation](self) for the transform's definition and
-/// the [processor conventions](crate::processors) for the shared API shape.
-///
-/// # Example
-///
-/// ```no_run
-/// use wgpu_sdr::{Stft, TypedBufferSlice};
-///
-/// # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, input: wgpu::Buffer) -> wgpu_sdr::Result<()> {
-/// let mut stft = Stft::<i8>::new(device, 512)?;
-/// let chunks = input.size() as usize / stft.chunk_bytes() as usize;
-/// let output = device.create_buffer(&wgpu::BufferDescriptor {
-///     label: Some("stft output"),
-///     size: stft.output_size(chunks as u64),
-///     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-///     mapped_at_creation: false,
-/// });
-/// let scratch = device.create_buffer(&wgpu::BufferDescriptor {
-///     label: Some("stft scratch"),
-///     size: stft.scratch_size(chunks as u64),
-///     usage: wgpu::BufferUsages::STORAGE,
-///     mapped_at_creation: false,
-/// });
-///
-/// let mut encoder = device.create_command_encoder(&Default::default());
-/// stft.encode(
-///     device,
-///     TypedBufferSlice::new(input.slice(..), [chunks as u64, 512, 1])?,
-///     TypedBufferSlice::new(output.slice(..), [2 * chunks as u64, 512, 1])?,
-///     scratch.slice(..),
-///     &mut encoder,
-/// )?;
-/// queue.submit([encoder.finish()]);
-/// # Ok(())
-/// # }
-/// ```
+/// See the [module documentation](self) for the transform's definition, an
+/// example, and the buffer contract, and the
+/// [processor conventions](crate::processors) for the shared API shape.
 #[derive(Debug)]
 pub struct Stft<T> {
     chunk_size: u32,

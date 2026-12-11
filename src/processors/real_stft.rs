@@ -5,6 +5,41 @@
 //! one-sided complex spectrum of each frame. Bin `k` in `0..=N / 2` is stored
 //! at index `k`, so DC is at index `0` and the Nyquist bin is last.
 //!
+//! # Example
+//!
+//! ```rust,no_run
+//! use wgpu_sdr::{RealStft, TypedBufferSlice};
+//!
+//! # async fn run(device: &wgpu::Device, queue: &wgpu::Queue, samples: wgpu::Buffer) -> wgpu_sdr::Result<()> {
+//! let mut stft = RealStft::new(device, 1024)?;
+//! let chunks = samples.size() / stft.chunk_bytes();
+//!
+//! let output = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("real stft output"),
+//!     size: stft.output_size(chunks),
+//!     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+//!     mapped_at_creation: false,
+//! });
+//! let scratch = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("real stft scratch"),
+//!     size: stft.scratch_size(chunks),
+//!     usage: wgpu::BufferUsages::STORAGE,
+//!     mapped_at_creation: false,
+//! });
+//!
+//! let mut encoder = device.create_command_encoder(&Default::default());
+//! stft.encode(
+//!     device,
+//!     TypedBufferSlice::new(samples.slice(..), [chunks, 1024, 1])?,
+//!     TypedBufferSlice::new(output.slice(..), [2 * chunks, 513, 1])?,
+//!     scratch.slice(..),
+//!     &mut encoder,
+//! )?;
+//! queue.submit([encoder.finish()]);
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Real transform
 //!
 //! Each length-`N` real frame is transformed with a length-`N / 2` complex FFT:
@@ -21,6 +56,21 @@
 //! for `N` input chunks the processor emits `2 * N` frames, the first frame is
 //! prefixed by silence, and the second half of the last chunk is kept for the
 //! next call. Call [`RealStft::reset_state`] to begin a new stream.
+//!
+//! # Buffer contract
+//!
+//! For `n` input chunks:
+//!
+//! | buffer  | shape                              | bytes                                     |
+//! |---------|------------------------------------|-------------------------------------------|
+//! | input   | `[n, chunk_size, 1]` (real `f32`)  | `n * chunk_size * 4`                      |
+//! | output  | `[2 * n, chunk_size / 2 + 1, 1]`   | `2 * n * (chunk_size / 2 + 1) * 8`        |
+//! | scratch | raw                                | [`RealStft::scratch_size`]`(n)`           |
+//!
+//! The output holds complex `f32` samples. All underlying buffers need
+//! [`STORAGE`](wgpu::BufferUsages::STORAGE) usage. Scratch holds one packed
+//! half-spectrum per frame and is never read before being written, so it may be
+//! shared with other processors.
 
 use num_complex::Complex;
 

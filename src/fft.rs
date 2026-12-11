@@ -551,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn bluestein_matches_the_direct_dft() {
+    fn bluestein_matches_rustfft() {
         let lengths = [2usize, 3, 4, 5, 7, 8, 9, 16, 17, 31, 64, 100, 127, 150, 255];
         for n in lengths {
             for direction in [FftDirection::Forward, FftDirection::Inverse] {

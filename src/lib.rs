@@ -5,6 +5,53 @@
 //! native Vulkan/Metal/DX12/OpenGL and in the browser. It targets WGSL compute
 //! shaders exclusively and does not use any external DSP library.
 //!
+//! # Quick start
+//!
+//! ```no_run
+//! use wgpu_sdr::{Stft, TypedBufferSlice};
+//!
+//! # async fn example(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu_sdr::Result<()> {
+//! // A 1024-point complex STFT over f32 samples.
+//! let mut stft = Stft::<f32>::new(device, 1024)?;
+//!
+//! // Caller-owned buffers; only `encode` ties them to an operation.
+//! let input = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("input"),
+//!     size: 1024 * 8 * 4, // four chunks of complex f32
+//!     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+//!     mapped_at_creation: false,
+//! });
+//! let output = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("output"),
+//!     size: 1024 * 8 * 8, // eight overlapping, windowed, shifted frames
+//!     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+//!     mapped_at_creation: false,
+//! });
+//! let scratch = device.create_buffer(&wgpu::BufferDescriptor {
+//!     label: Some("scratch"),
+//!     size: stft.scratch_size(4),
+//!     usage: wgpu::BufferUsages::STORAGE,
+//!     mapped_at_creation: false,
+//! });
+//!
+//! let mut encoder = device.create_command_encoder(&Default::default());
+//! stft.encode(
+//!     device,
+//!     TypedBufferSlice::new(input.slice(..), [4, 1024, 1])?,
+//!     TypedBufferSlice::new(output.slice(..), [8, 1024, 1])?,
+//!     scratch.slice(..),
+//!     &mut encoder,
+//! )?;
+//! queue.submit([encoder.finish()]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The code above only records GPU work. It has no CPU-side readback, so it is
+//! equally valid on native and on the web, where the caller drives submission
+//! from the browser event loop. See [`processors`] for the full set of
+//! processors; each has its own overview, example, and buffer contract.
+//!
 //! # Layers
 //!
 //! The crate is deliberately split into two layers.
@@ -67,52 +114,6 @@
 //! Two simple, FFT-free processors round out the set: [`RowPowerSum`] reduces
 //! each row of a complex block to its total power, and [`FmDemodulator`] turns
 //! a complex baseband stream into real frequency-deviation samples.
-//!
-//! # Example
-//!
-//! ```no_run
-//! use wgpu_sdr::{Stft, TypedBufferSlice};
-//!
-//! # async fn example(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu_sdr::Result<()> {
-//! // A 1024-point complex STFT over f32 samples.
-//! let mut stft = Stft::<f32>::new(device, 1024)?;
-//!
-//! // Caller-owned buffers; only `encode` ties them to an operation.
-//! let input = device.create_buffer(&wgpu::BufferDescriptor {
-//!     label: Some("input"),
-//!     size: 1024 * 8 * 4, // four chunks of complex f32
-//!     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-//!     mapped_at_creation: false,
-//! });
-//! let output = device.create_buffer(&wgpu::BufferDescriptor {
-//!     label: Some("output"),
-//!     size: 1024 * 8 * 8, // eight overlapping, windowed, shifted frames
-//!     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-//!     mapped_at_creation: false,
-//! });
-//! let scratch = device.create_buffer(&wgpu::BufferDescriptor {
-//!     label: Some("scratch"),
-//!     size: stft.scratch_size(4),
-//!     usage: wgpu::BufferUsages::STORAGE,
-//!     mapped_at_creation: false,
-//! });
-//!
-//! let mut encoder = device.create_command_encoder(&Default::default());
-//! stft.encode(
-//!     device,
-//!     TypedBufferSlice::new(input.slice(..), [4, 1024, 1])?,
-//!     TypedBufferSlice::new(output.slice(..), [8, 1024, 1])?,
-//!     scratch.slice(..),
-//!     &mut encoder,
-//! )?;
-//! queue.submit([encoder.finish()]);
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! The code above only records GPU work. It has no CPU-side readback, so it is
-//! equally valid on native and on the web, where the caller drives submission
-//! from the browser event loop.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

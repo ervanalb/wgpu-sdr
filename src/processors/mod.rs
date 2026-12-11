@@ -10,6 +10,23 @@
 //! input: compiled pipelines, bind-group layouts, twiddle tables, windows, and
 //! run-to-run state. It is the primary API of `wgpu-sdr`.
 //!
+//! # Included processors
+//!
+//! | processor                | input                          | output                            |
+//! |--------------------------|--------------------------------|-----------------------------------|
+//! | [`Stft`]                 | complex `i8` or `f32`          | DC-centered complex spectra       |
+//! | [`ReassignedSpectrogram`]| complex `i8` or `f32`          | `[power, time, frequency]` cells  |
+//! | [`Istft`]                | DC-centered complex spectra    | complex time samples              |
+//! | [`RealStft`]             | real `f32`                     | one-sided complex spectra         |
+//! | [`RealIstft`]            | one-sided complex spectra      | real `f32` time samples           |
+//! | [`Resampler`]            | complex `f32`                  | complex `f32` at a new rate       |
+//! | [`RealResampler`]        | real `f32`                     | real `f32` at a new rate          |
+//! | [`RowPowerSum`]          | complex `f32` block            | one real power per row            |
+//! | [`FmDemodulator`]        | complex `f32` baseband         | real frequency deviation          |
+//!
+//! Each processor's module documentation has an overview, an example, and its
+//! exact buffer contract.
+//!
 //! # Conventions
 //!
 //! Every processor follows the same shape.
@@ -49,6 +66,20 @@
 //! (256 bytes on baseline WebGPU), and the used region must fit within the
 //! device's maximum storage-buffer binding size. Shader indices are relative
 //! to the bound slice.
+//!
+//! # Validation and limits
+//!
+//! Each `encode` method validates input shapes, slice sizes, alignment, buffer
+//! usages, and 32-bit indexing limits, and returns [`crate::Error`] rather than
+//! recording a broken dispatch.
+//!
+//! The frame index is carried in the dispatch's `y` dimension, so a single
+//! call may produce at most
+//! [`max_compute_workgroups_per_dimension`](wgpu::Limits::max_compute_workgroups_per_dimension)
+//! frames (65535 on baseline WebGPU). Split longer captures into several
+//! calls; the persistent overlap state makes the split seamless. Each bound
+//! region must also fit within the device's
+//! [`max_storage_buffer_binding_size`](wgpu::Limits::max_storage_buffer_binding_size).
 
 pub mod fm;
 pub mod istft;
