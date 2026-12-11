@@ -2,7 +2,7 @@
 name = "wgpu-sdr"
 version = "0.1.0"
 edition = "2024"
-description = "GPU-accelerated software-defined radio signal processing on wgpu"
+description = "GPU-accelerated signal processing for software-defined radio"
 license = "MIT OR Apache-2.0"
 keywords = ["sdr", "wgpu", "dsp", "fft", "gpu"]
 categories = ["science", "multimedia::audio"]
